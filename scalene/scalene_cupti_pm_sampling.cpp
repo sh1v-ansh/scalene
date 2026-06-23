@@ -13,9 +13,12 @@
 #include <cupti_profiler_target.h>
 #include <cupti_target.h>
 
+#include <cuda_runtime_api.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -24,9 +27,23 @@
 namespace scalene_cupti_pm {
 namespace {
 
-constexpr uint64_t kSamplingIntervalNs = 3'000'000;  // 3 ms base interval
+std::atomic<bool> g_pm_start_failed{false};
+
+// 2 ms GPU-time interval on GA10x+ keeps PM overhead in Scalene's ~10–20% budget.
+constexpr uint64_t kSamplingIntervalGpuTimeNs = 2'000'000;
+// Volta/Turing/GA100: SYSCLK interval (~2 ms at ~1 GHz).
+constexpr uint64_t kSamplingIntervalSysclkCycles = 2'000'000;
 constexpr uint64_t kHardwareBufferSize = 32 * 1024 * 1024;
 constexpr uint32_t kMaxPmSamples = 4096;
+
+bool supports_gpu_time_trigger(int device_index) {
+  cudaDeviceProp prop{};
+  if (cudaGetDeviceProperties(&prop, device_index) != cudaSuccess) {
+    return false;
+  }
+  // GPU_TIME_INTERVAL is GA10x (8.6+) and newer; see cupti_pmsampling.h.
+  return prop.major > 8 || (prop.major == 8 && prop.minor >= 6);
+}
 
 struct SampleMetrics {
   uint64_t start_ns;
@@ -66,16 +83,38 @@ const char *kRequestedMetrics[] = {
 
 bool cupti_ok(CUptiResult result) { return result == CUPTI_SUCCESS; }
 
+bool ensure_cuda_ready(int device_index) {
+  if (cudaSetDevice(device_index) != cudaSuccess) {
+    return false;
+  }
+  // Force primary context creation; required before counter availability.
+  cudaFree(0);
+  const cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess || err == cudaErrorInvalidValue;
+}
+
 bool load_counter_availability(int device_index) {
   CUpti_PmSampling_GetCounterAvailability_Params params = {
       CUpti_PmSampling_GetCounterAvailability_Params_STRUCT_SIZE};
   params.deviceIndex = device_index;
-  if (!cupti_ok(cuptiPmSamplingGetCounterAvailability(&params))) {
+  const CUptiResult size_result = cuptiPmSamplingGetCounterAvailability(&params);
+  if (!cupti_ok(size_result)) {
     return false;
   }
   g_counter_availability_image.resize(params.counterAvailabilityImageSize);
   params.pCounterAvailabilityImage = g_counter_availability_image.data();
-  return cupti_ok(cuptiPmSamplingGetCounterAvailability(&params));
+  const CUptiResult fill_result = cuptiPmSamplingGetCounterAvailability(&params);
+  if (!cupti_ok(fill_result)) {
+    if (fill_result == CUPTI_ERROR_INSUFFICIENT_PRIVILEGES) {
+      std::fputs(
+          "Scalene: GPU PM counters unavailable (insufficient privileges). "
+          "Enable GPU performance counters in NVIDIA Control Panel (Developer "
+          "settings) or run as administrator.\n",
+          stderr);
+    }
+    return false;
+  }
+  return true;
 }
 
 bool create_config_image() {
@@ -173,6 +212,20 @@ bool init_counter_data_image() {
   return cupti_ok(cuptiPmSamplingCounterDataImageInitialize(&init_params));
 }
 
+void reset_counter_data_image() {
+  if (g_pm_sampler == nullptr || g_counter_data_image.empty()) {
+    return;
+  }
+  CUpti_PmSampling_CounterDataImage_Initialize_Params init_params = {
+      CUpti_PmSampling_CounterDataImage_Initialize_Params_STRUCT_SIZE};
+  init_params.pPmSamplingObject = g_pm_sampler;
+  init_params.counterDataSize = g_counter_data_image.size();
+  init_params.pCounterData = g_counter_data_image.data();
+  if (cupti_ok(cuptiPmSamplingCounterDataImageInitialize(&init_params))) {
+    g_processed_sample_count = 0;
+  }
+}
+
 void evaluate_decoded_samples() {
   if (g_host_object == nullptr || g_pm_sampler == nullptr ||
       g_counter_data_image.empty() || g_metric_names.empty()) {
@@ -234,11 +287,6 @@ void evaluate_decoded_samples() {
 
 void shutdown_locked() {
   if (g_pm_sampler != nullptr) {
-    CUpti_PmSampling_Stop_Params stop = {
-        CUpti_PmSampling_Stop_Params_STRUCT_SIZE};
-    stop.pPmSamplingObject = g_pm_sampler;
-    cuptiPmSamplingStop(&stop);
-
     CUpti_PmSampling_Disable_Params disable = {
         CUpti_PmSampling_Disable_Params_STRUCT_SIZE};
     disable.pPmSamplingObject = g_pm_sampler;
@@ -273,10 +321,18 @@ bool start(int device_index) {
   if (g_active.load()) {
     return true;
   }
+  if (g_pm_start_failed.load()) {
+    return false;
+  }
+  if (!ensure_cuda_ready(device_index)) {
+    g_pm_start_failed.store(true);
+    return false;
+  }
 
   CUpti_Profiler_Initialize_Params profiler_init = {
       CUpti_Profiler_Initialize_Params_STRUCT_SIZE};
   if (!cupti_ok(cuptiProfilerInitialize(&profiler_init))) {
+    g_pm_start_failed.store(true);
     return false;
   }
 
@@ -290,9 +346,19 @@ bool start(int device_index) {
   }
   g_chip_name = chip.pChipName;
 
-  if (!load_counter_availability(device_index) || !create_config_image() ||
-      !init_host_object()) {
+  if (!load_counter_availability(device_index)) {
     shutdown_locked();
+    g_pm_start_failed.store(true);
+    return false;
+  }
+  if (!create_config_image()) {
+    shutdown_locked();
+    g_pm_start_failed.store(true);
+    return false;
+  }
+  if (!init_host_object()) {
+    shutdown_locked();
+    g_pm_start_failed.store(true);
     return false;
   }
 
@@ -311,9 +377,20 @@ bool start(int device_index) {
   config.pConfig = g_config_image.data();
   config.configSize = g_config_image.size();
   config.hardwareBufferSize = kHardwareBufferSize;
-  config.samplingInterval = kSamplingIntervalNs;
+  if (supports_gpu_time_trigger(device_index)) {
+    config.triggerMode = CUPTI_PM_SAMPLING_TRIGGER_MODE_GPU_TIME_INTERVAL;
+    config.samplingInterval = kSamplingIntervalGpuTimeNs;
+    config.hwBufferAppendMode =
+        CUPTI_PM_SAMPLING_HARDWARE_BUFFER_APPEND_MODE_KEEP_LATEST;
+  } else {
+    config.triggerMode = CUPTI_PM_SAMPLING_TRIGGER_MODE_GPU_SYSCLK_INTERVAL;
+    config.samplingInterval = kSamplingIntervalSysclkCycles;
+    config.hwBufferAppendMode =
+        CUPTI_PM_SAMPLING_HARDWARE_BUFFER_APPEND_MODE_KEEP_OLDEST;
+  }
   if (!cupti_ok(cuptiPmSamplingSetConfig(&config)) || !init_counter_data_image()) {
     shutdown_locked();
+    g_pm_start_failed.store(true);
     return false;
   }
 
@@ -333,6 +410,13 @@ void stop() {
   if (!g_active.load()) {
     return;
   }
+  // Stop collection first, then decode any records still in the HW buffer.
+  if (g_pm_sampler != nullptr) {
+    CUpti_PmSampling_Stop_Params stop_params = {
+        CUpti_PmSampling_Stop_Params_STRUCT_SIZE};
+    stop_params.pPmSamplingObject = g_pm_sampler;
+    cuptiPmSamplingStop(&stop_params);
+  }
   flush();
   shutdown_locked();
   std::lock_guard<std::mutex> lock(g_samples_mutex);
@@ -346,16 +430,23 @@ void flush() {
     return;
   }
 
-  CUpti_PmSampling_DecodeData_Params decode = {
-      CUpti_PmSampling_DecodeData_Params_STRUCT_SIZE};
-  decode.pPmSamplingObject = g_pm_sampler;
-  decode.pCounterDataImage = g_counter_data_image.data();
-  decode.counterDataImageSize = g_counter_data_image.size();
-  if (!cupti_ok(cuptiPmSamplingDecodeData(&decode))) {
-    return;
+  // Drain the hardware buffer in batches (see CUPTI pm_sampling sample).
+  for (;;) {
+    CUpti_PmSampling_DecodeData_Params decode = {
+        CUpti_PmSampling_DecodeData_Params_STRUCT_SIZE};
+    decode.pPmSamplingObject = g_pm_sampler;
+    decode.pCounterDataImage = g_counter_data_image.data();
+    decode.counterDataImageSize = g_counter_data_image.size();
+    if (!cupti_ok(cuptiPmSamplingDecodeData(&decode))) {
+      break;
+    }
+    evaluate_decoded_samples();
+    if (decode.decodeStopReason ==
+        CUPTI_PM_SAMPLING_DECODE_STOP_REASON_END_OF_RECORDS) {
+      break;
+    }
+    reset_counter_data_image();
   }
-
-  evaluate_decoded_samples();
 }
 
 void counters_for_window(uint64_t start_ns, uint64_t end_ns,
