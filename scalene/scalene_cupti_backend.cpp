@@ -7,9 +7,8 @@
 //   2. Activity API — records when each kernel finishes on the GPU, including
 //      the same correlation_id and the kernel runtime. We match the ID back to
 //      the stored line and enqueue a completed record for Python to drain.
-//   3. PM Sampling API — collects hardware counters at periodic intervals.
-//      When a kernel finishes, we match its time window against PM sample
-//      windows and attach scaled counter values to the drain record.
+//   3. PM Sampling API — periodic hardware counters, matched to kernel time
+//      windows when Python drains (see attach_pm_counters).
 //
 // Compiled only when CUDA/CUPTI is found at install time (see setup.py).
 
@@ -44,6 +43,8 @@ struct CompletedKernel {
   std::string filename;
   int lineno;
   int device_id;
+  uint64_t start_ns;
+  uint64_t end_ns;
   uint64_t duration_ns;
   std::unordered_map<std::string, double> counters;
 };
@@ -320,6 +321,26 @@ static bool is_device_sync_callback(const char *function_name) {
 // CUPTI Activity API — kernel completion records
 // ---------------------------------------------------------------------------
 
+static void attach_pm_counters(CompletedKernel &kernel) {
+  if (!scalene_cupti_pm::is_active() || kernel.start_ns >= kernel.end_ns) {
+    return;
+  }
+  scalene_cupti_pm::counters_for_window(kernel.start_ns, kernel.end_ns,
+                                        kernel.counters);
+}
+
+static void attach_pm_counters_to_pending() {
+  if (!scalene_cupti_pm::is_active()) {
+    return;
+  }
+  scalene_cupti_pm::flush();
+  std::lock_guard<std::mutex> lock(g_completed_mutex);
+  for (CompletedKernel &kernel : g_completed_kernels) {
+    kernel.counters.clear();
+    attach_pm_counters(kernel);
+  }
+}
+
 static void handle_kernel_activity(CUpti_Activity *record) {
   CUpti_ActivityKernel4 *kernel = reinterpret_cast<CUpti_ActivityKernel4 *>(record);
   if (kernel->end <= kernel->start) {
@@ -340,12 +361,9 @@ static void handle_kernel_activity(CUpti_Activity *record) {
   completed.filename = std::move(line.filename);
   completed.lineno = line.lineno;
   completed.device_id = static_cast<int>(kernel->deviceId);
+  completed.start_ns = kernel->start;
+  completed.end_ns = kernel->end;
   completed.duration_ns = kernel->end - kernel->start;
-
-  if (scalene_cupti_pm::is_active()) {
-    scalene_cupti_pm::counters_for_window(
-        kernel->start, kernel->end, completed.counters);
-  }
 
   std::lock_guard<std::mutex> lock(g_completed_mutex);
   g_completed_kernels.push_back(std::move(completed));
@@ -404,6 +422,12 @@ static void CUPTIAPI api_callback(void * /*userdata*/,
   }
 
   if (cb_info->callbackSite == CUPTI_API_ENTER) {
+    if (is_launch && !scalene_cupti_pm::is_active()) {
+      static std::atomic<bool> pm_start_attempted{false};
+      if (!pm_start_attempted.exchange(true)) {
+        scalene_cupti_pm::start(0);
+      }
+    }
     stash_line_for_callback(cb_info, current_python_line());
     return;
   }
@@ -416,6 +440,10 @@ static void CUPTIAPI api_callback(void * /*userdata*/,
     store_launch_attribution(cb_info->correlationId, std::move(line));
   } else {
     record_sync_event(std::move(line));
+    // Queue kernel activity from this sync point; PM counters attach at drain.
+    if (g_initialized.load()) {
+      cuptiActivityFlushAll(0);
+    }
   }
 }
 
@@ -481,9 +509,6 @@ static PyObject *cupti_start(PyObject * /*self*/, PyObject * /*args*/) {
   g_profiling.store(true);
   g_initialized.store(true);
 
-  // PM Sampling is optional: kernel timing works even if counter collection fails.
-  scalene_cupti_pm::start(0);
-
   Py_RETURN_NONE;
 }
 
@@ -491,6 +516,12 @@ static PyObject *cupti_stop(PyObject * /*self*/, PyObject * /*args*/) {
   if (!g_profiling.load()) {
     Py_RETURN_NONE;
   }
+
+  // Collect PM samples and pending Activity records while callbacks are still
+  // active. Programs that enqueue many async kernels and synchronize once
+  // rely on this final flush (see test/cupti_smoke.py).
+  scalene_cupti_pm::flush();
+  cuptiActivityFlushAll(0);
 
   g_profiling.store(false);
 
@@ -501,6 +532,7 @@ static PyObject *cupti_stop(PyObject * /*self*/, PyObject * /*args*/) {
   }
 
   cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+  attach_pm_counters_to_pending();
   scalene_cupti_pm::stop();
 
   {
@@ -515,8 +547,6 @@ static PyObject *cupti_flush(PyObject * /*self*/, PyObject * /*args*/) {
   if (!g_initialized.load()) {
     Py_RETURN_NONE;
   }
-  // Pull PM samples before flushing kernel activity so attribution sees them.
-  scalene_cupti_pm::flush();
   cuptiActivityFlushAll(0);
   Py_RETURN_NONE;
 }
@@ -551,6 +581,8 @@ static PyObject *make_kernel_tuple(const CompletedKernel &kernel) {
 }
 
 static PyObject *cupti_drain(PyObject * /*self*/, PyObject * /*args*/) {
+  attach_pm_counters_to_pending();
+
   std::vector<CompletedKernel> local;
   {
     std::lock_guard<std::mutex> lock(g_completed_mutex);
