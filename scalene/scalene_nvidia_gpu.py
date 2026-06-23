@@ -114,7 +114,7 @@ class ScaleneNVIDIAGPU(ScaleneAccelerator):
         # Adapted from https://github.com/gpuopenanalytics/pynvml/issues/21#issuecomment-678808658
         if not self.has_gpu():
             return 0
-        total_used_GPU_memory = 0
+        total_used_GPU_memory = 0.0
         for i in range(self.__ngpus):
             handle = self.__handle[i]
             with contextlib.suppress(Exception):
@@ -124,6 +124,13 @@ class ScaleneNVIDIAGPU(ScaleneAccelerator):
                         # First check is to protect against return of None
                         # from incompatible NVIDIA drivers.
                         total_used_GPU_memory += proc.usedGpuMemory / 1048576
+        if total_used_GPU_memory <= 0.0:
+            # Windows/WDDM often omits per-process usedGpuMemory; use device-wide
+            # used memory so GPU memory columns are not blank on CUDA workloads.
+            with contextlib.suppress(Exception):
+                for i in range(self.__ngpus):
+                    info = pynvml.nvmlDeviceGetMemoryInfo(self.__handle[i])
+                    total_used_GPU_memory += info.used / 1048576.0
         return total_used_GPU_memory
 
     def get_num_cores(self) -> int:
