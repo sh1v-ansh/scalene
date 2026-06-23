@@ -1355,9 +1355,6 @@ class Scalene:
         if Scalene.__cupti is not None:
             Scalene._update_gpu_kernel_stats()
             Scalene.__cupti.stop()
-            # stop() flushes Activity after the last tick; drain once more so
-            # those kernels reach statistics before PM teardown clears samples.
-            Scalene._update_gpu_kernel_stats()
 
         if Scalene.__args.outfile:
             Scalene.__profile_filename = Filename(
