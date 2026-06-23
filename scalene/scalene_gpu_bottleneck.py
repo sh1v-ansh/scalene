@@ -1,8 +1,15 @@
 """GPU bottleneck classification from CUPTI per-line statistics.
 
-Priority order (highest first): synchronization, launch overhead, occupancy,
-memory (roofline), compute (roofline). See the CUPTI GPU profiling design for
-rationale.
+CUPTI exposes two layers of GPU data:
+
+  * **Activity API (kernel time)** — one record per finished kernel; reliable
+    even on short programs. Always surfaced via ``n_gpu_kernel_time_sec`` and
+    the ``_GPUms`` CLI/GUI column.
+  * **PM Sampling (BW/F, AI, roofline)** — periodic hardware counters; may be
+    empty on very short runs or when sampling misses overlapping kernels.
+
+Priority order for bottlenecks (highest first): synchronization, launch
+overhead, occupancy, memory (roofline), compute (roofline).
 """
 
 from __future__ import annotations
@@ -117,18 +124,40 @@ def format_gpu_bottleneck(label: str) -> str:
     }.get(label, "")
 
 
-CUPTI_CLI_EXTRA_WIDTH = 18
+# Extra CLI column width when CUPTI columns are shown: GPUms + BW/F + AI + bound.
+CUPTI_CLI_EXTRA_WIDTH = 25
 
 
-def cupti_line_display_fields(line_info: Mapping[str, Any]) -> Tuple[str, str, str]:
-    """Return ``(bw/flops, ai, bottleneck)`` strings for CLI rows."""
+def format_gpu_kernel_time_ms(kernel_sec: float) -> str:
+    """Format CUPTI kernel time for CLI/GUI (milliseconds, empty when zero).
+
+    Kernel time comes from the Activity API (one record per finished kernel) and
+    is available even on short programs. PM Sampling counters may still be empty.
+    """
+    if kernel_sec <= 0:
+        return ""
+    ms = kernel_sec * 1000.0
+    if ms >= 100:
+        return f"{ms:.0f}"
+    if ms >= 10:
+        return f"{ms:.1f}"
+    if ms >= 1:
+        return f"{ms:.2f}"
+    return f"{ms:.3f}"
+
+
+def cupti_line_display_fields(line_info: Mapping[str, Any]) -> Tuple[str, str, str, str]:
+    """Return ``(kernel_ms, bw/flops, ai, bottleneck)`` strings for CLI/GUI rows."""
+    kernel_ms = format_gpu_kernel_time_ms(
+        float(line_info.get("n_gpu_kernel_time_sec", 0) or 0)
+    )
     bw = float(line_info.get("n_gpu_dram_bw_pct", 0) or 0)
     flops = float(line_info.get("n_gpu_flops_pct", 0) or 0)
     util = "" if bw < 1 and flops < 1 else f"{bw:.0f}/{flops:.0f}"
     ai = float(line_info.get("n_gpu_arithmetic_intensity", 0) or 0)
     ai_str = "" if ai <= 0 else f"{ai:.1f}"
     bound = format_gpu_bottleneck(str(line_info.get("gpu_bottleneck", "") or ""))
-    return util, ai_str, bound
+    return kernel_ms, util, ai_str, bound
 
 
 def profile_has_cupti_gpu_data(gpu_kernel_time: Mapping[Any, Mapping[Any, float]]) -> bool:

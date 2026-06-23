@@ -722,6 +722,12 @@ class ScaleneParseArgs:
                 )
             if has_cupti_gpu:
                 tbl.add_column(
+                    Markdown("––––  \n_GPUms", style=ScaleneParseArgs.gpu_color),
+                    style=ScaleneParseArgs.gpu_color,
+                    no_wrap=True,
+                    width=7,
+                )
+                tbl.add_column(
                     Markdown("––––  \n_BW/F", style=ScaleneParseArgs.gpu_color),
                     style=ScaleneParseArgs.gpu_color,
                     no_wrap=True,

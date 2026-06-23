@@ -486,6 +486,12 @@ class ScaleneOutput:
                 )
             if self.cupti_gpu:
                 tbl.add_column(
+                    Markdown("––––  \n_GPUms", style=self.gpu_color),
+                    style=self.gpu_color,
+                    no_wrap=True,
+                    width=7,
+                )
+                tbl.add_column(
                     Markdown("––––  \n_BW/F", style=self.gpu_color),
                     style=self.gpu_color,
                     no_wrap=True,
