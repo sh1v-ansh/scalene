@@ -13,9 +13,10 @@ a harmless no-op, so callers can use this class unconditionally.
 
 GPU support: collecting performance counters relies on CUPTI's PM Sampling
 feature, which is only available on Volta-generation cards and newer (compute
-capability 7.0+). On older GPUs such as the NVIDIA 10-series, this wrapper
-reports itself unavailable, and Scalene falls back to the coarser GPU statistics
-it gathers through NVML (the standard NVIDIA management library).
+capability 7.0+). On Windows, PM Sampling also requires permission to access
+GPU performance counters (NVIDIA Control Panel Developer settings, or run as
+administrator). When PM Sampling is unavailable, kernel timing from the
+Activity API still works; BW/F and AI columns stay empty.
 """
 
 from __future__ import annotations
