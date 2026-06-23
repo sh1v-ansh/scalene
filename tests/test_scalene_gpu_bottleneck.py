@@ -1,6 +1,8 @@
-"""Unit tests for CUPTI GPU bottleneck classification."""
+"""Unit tests for CUPTI GPU bottleneck classification and output helpers."""
 
 from __future__ import annotations
+
+import pytest
 
 from scalene.scalene_gpu_bottleneck import (
     GPU_BOTTLENECK_COMPUTE,
@@ -9,6 +11,7 @@ from scalene.scalene_gpu_bottleneck import (
     GPU_BOTTLENECK_OCCUPANCY,
     GPU_BOTTLENECK_SYNC,
     classify_gpu_bottleneck,
+    cupti_line_display_fields,
     format_gpu_bottleneck,
 )
 from scalene.scalene_statistics import (
@@ -115,3 +118,58 @@ class TestGPUStatisticsBottleneck:
 class TestFormatGpuBottleneck:
     def test_format_gpu_bottleneck(self) -> None:
         assert format_gpu_bottleneck(GPU_BOTTLENECK_MEMORY) == "mem"
+
+
+class TestCuptiJsonOutput:
+    def test_output_profile_line_includes_cupti_fields(self) -> None:
+        from scalene.scalene_json import ScaleneJSON
+        from scalene.scalene_statistics import ScaleneStatistics
+
+        stats = ScaleneStatistics()
+        stats.elapsed_time = 1.0
+        fname = Filename("train.py")
+        lineno = LineNumber(12)
+        stats.gpu_stats.record_kernel(
+            fname,
+            lineno,
+            500_000_000,
+            {
+                GPU_COUNTER_DRAM_BYTES: 1000.0,
+                GPU_COUNTER_FP32_OPS: 2000.0,
+                GPU_COUNTER_DRAM_BW_PCT: 60.0,
+                GPU_COUNTER_FLOPS_PCT: 20.0,
+            },
+        )
+
+        payload = ScaleneJSON().output_profile_line(
+            fname=fname,
+            fname_print=fname,
+            line_no=lineno,
+            line="y = x @ x",
+            stats=stats,
+            profile_this_code=lambda _f, _l: True,
+            force_print=True,
+        )
+
+        assert payload["n_gpu_kernel_time_sec"] == pytest.approx(0.5)
+        assert payload["n_gpu_percent"] == pytest.approx(50.0)
+        assert payload["n_gpu_arithmetic_intensity"] == pytest.approx(2.0)
+        assert payload["n_gpu_dram_bw_pct"] == pytest.approx(60.0)
+        assert payload["n_gpu_flops_pct"] == pytest.approx(20.0)
+        assert payload["gpu_bottleneck"] in {
+            GPU_BOTTLENECK_MEMORY,
+            GPU_BOTTLENECK_COMPUTE,
+        }
+
+    def test_cupti_line_display_fields(self) -> None:
+        util, ai, bound = cupti_line_display_fields(
+            {
+                "n_gpu_dram_bw_pct": 72.0,
+                "n_gpu_flops_pct": 45.0,
+                "n_gpu_arithmetic_intensity": 8.5,
+                "gpu_bottleneck": GPU_BOTTLENECK_MEMORY,
+            }
+        )
+        assert util == "72/45"
+        assert ai == "8.5"
+        assert bound == "mem"

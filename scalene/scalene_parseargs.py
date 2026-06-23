@@ -597,6 +597,7 @@ class ScaleneParseArgs:
         from rich.table import Table
         from rich.text import Text
 
+        from scalene.scalene_gpu_bottleneck import CUPTI_CLI_EXTRA_WIDTH, cupti_line_display_fields
         from scalene.scalene_json import ScaleneJSON
         from scalene.syntaxline import SyntaxLine
 
@@ -614,6 +615,7 @@ class ScaleneParseArgs:
         # Check what was profiled
         has_memory = profile_data.get("memory", False)
         has_gpu = profile_data.get("gpu", False)
+        has_cupti_gpu = profile_data.get("cupti_gpu", False)
         has_async = profile_data.get("async_profile", False)
 
         files = profile_data.get("files", {})
@@ -670,6 +672,8 @@ class ScaleneParseArgs:
                 other_columns_width = 75 + (6 if has_gpu else 0)
             else:
                 other_columns_width = 37 + (5 if has_gpu else 0)
+            if has_cupti_gpu:
+                other_columns_width += CUPTI_CLI_EXTRA_WIDTH
             if has_async:
                 other_columns_width += 7
             code_width = column_width - other_columns_width
@@ -712,6 +716,25 @@ class ScaleneParseArgs:
             if has_gpu:
                 tbl.add_column(
                     Markdown("––––––  \n_GPU_", style=ScaleneParseArgs.gpu_color),
+                    style=ScaleneParseArgs.gpu_color,
+                    no_wrap=True,
+                    width=6,
+                )
+            if has_cupti_gpu:
+                tbl.add_column(
+                    Markdown("––––  \n_BW/F", style=ScaleneParseArgs.gpu_color),
+                    style=ScaleneParseArgs.gpu_color,
+                    no_wrap=True,
+                    width=7,
+                )
+                tbl.add_column(
+                    Markdown("––––  \n_AI_", style=ScaleneParseArgs.gpu_color),
+                    style=ScaleneParseArgs.gpu_color,
+                    no_wrap=True,
+                    width=5,
+                )
+                tbl.add_column(
+                    Markdown("––––  \n_bound", style=ScaleneParseArgs.gpu_color),
                     style=ScaleneParseArgs.gpu_color,
                     no_wrap=True,
                     width=6,
@@ -894,6 +917,8 @@ class ScaleneParseArgs:
 
                 if has_gpu:
                     row.append(gpu_str)
+                if has_cupti_gpu:
+                    row.extend(cupti_line_display_fields(line_info))
 
                 if has_async:
                     await_pct = line_info.get("n_async_await_percent", 0)

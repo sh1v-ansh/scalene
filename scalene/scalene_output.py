@@ -16,6 +16,11 @@ from rich.table import Table
 from rich.text import Text
 
 from scalene import sparkline
+from scalene.scalene_gpu_bottleneck import (
+    CUPTI_CLI_EXTRA_WIDTH,
+    cupti_line_display_fields,
+    profile_has_cupti_gpu_data,
+)
 from scalene.scalene_json import ScaleneJSON
 from scalene.scalene_leak_analysis import ScaleneLeakAnalysis
 from scalene.scalene_statistics import Filename, LineNumber, ScaleneStatistics
@@ -54,6 +59,9 @@ class ScaleneOutput:
 
         # if we are on a GPU or not
         self.gpu = False
+
+        # True when the profile includes per-line CUPTI kernel metrics.
+        self.cupti_gpu = False
 
     # Profile output methods
 
@@ -238,6 +246,8 @@ class ScaleneOutput:
                 row.append(n_async_await_str)
             if self.gpu:
                 row.append(ngpus)
+            if self.cupti_gpu:
+                row.extend(cupti_line_display_fields(obj))
             row.extend(
                 [n_python_fraction_str, n_growth_mem_str, nufs, n_copy_mb_s_str, line]
             )
@@ -269,6 +279,8 @@ class ScaleneOutput:
                 row.append(n_async_await_str)
             if self.gpu:
                 row.append(ngpus)
+            if self.cupti_gpu:
+                row.extend(cupti_line_display_fields(obj))
             row.append(line)
             tbl.add_row(*row)
 
@@ -293,6 +305,7 @@ class ScaleneOutput:
         json.gpu = self.gpu
         if not pid:
             stats.merge_stats(python_alias_dir)
+        self.cupti_gpu = profile_has_cupti_gpu_data(stats.gpu_stats.gpu_kernel_time)
         # If we've collected any samples, dump them.
         if (
             not stats.cpu_stats.total_cpu_samples
@@ -471,6 +484,25 @@ class ScaleneOutput:
                     no_wrap=True,
                     width=6,
                 )
+            if self.cupti_gpu:
+                tbl.add_column(
+                    Markdown("––––  \n_BW/F", style=self.gpu_color),
+                    style=self.gpu_color,
+                    no_wrap=True,
+                    width=7,
+                )
+                tbl.add_column(
+                    Markdown("––––  \n_AI_", style=self.gpu_color),
+                    style=self.gpu_color,
+                    no_wrap=True,
+                    width=5,
+                )
+                tbl.add_column(
+                    Markdown("––––  \n_bound", style=self.gpu_color),
+                    style=self.gpu_color,
+                    no_wrap=True,
+                    width=6,
+                )
 
             other_columns_width = 0  # Size taken up by all columns BUT code
 
@@ -500,11 +532,17 @@ class ScaleneOutput:
                     width=6,
                 )
                 other_columns_width = (
-                    75 + (6 if self.gpu else 0) + (6 if profile_async else 0)
+                    75
+                    + (6 if self.gpu else 0)
+                    + (CUPTI_CLI_EXTRA_WIDTH if self.cupti_gpu else 0)
+                    + (6 if profile_async else 0)
                 )
             else:
                 other_columns_width = (
-                    37 + (5 if self.gpu else 0) + (6 if profile_async else 0)
+                    37
+                    + (5 if self.gpu else 0)
+                    + (CUPTI_CLI_EXTRA_WIDTH if self.cupti_gpu else 0)
+                    + (6 if profile_async else 0)
                 )
             tbl.add_column(
                 "\n" + fname_print,

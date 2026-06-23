@@ -21,11 +21,14 @@ from pydantic import (
     model_validator,
 )
 
+from scalene.scalene_gpu_bottleneck import profile_has_cupti_gpu_data
 from scalene.scalene_analysis import ScaleneAnalysis
 from scalene.scalene_leak_analysis import ScaleneLeakAnalysis
 from scalene.scalene_statistics import (
     CombinedStackKey,
     Filename,
+    GPU_COUNTER_DRAM_BW_PCT,
+    GPU_COUNTER_FLOPS_PCT,
     LineNumber,
     NativeFrameKey,
     PyFrameKey,
@@ -316,6 +319,11 @@ class FunctionDetail(BaseModel):
     n_async_concurrency_peak: float = Field(0, ge=0)
     async_task_names: List[str] = Field(default_factory=list)
     is_coroutine: StrictBool = False
+    n_gpu_kernel_time_sec: NonNegativeFloat = 0
+    n_gpu_arithmetic_intensity: NonNegativeFloat = 0
+    n_gpu_dram_bw_pct: float = Field(0, ge=0, le=100)
+    n_gpu_flops_pct: float = Field(0, ge=0, le=100)
+    gpu_bottleneck: str = ""
 
     @model_validator(mode="after")
     def check_cpu_percentages(self) -> Any:
@@ -537,6 +545,11 @@ class ScaleneJSON:
                 "async_task_names": [],
                 "is_coroutine": False,
                 "memory_samples": [],
+                "n_gpu_kernel_time_sec": 0,
+                "n_gpu_arithmetic_intensity": 0,
+                "n_gpu_dram_bw_pct": 0,
+                "n_gpu_flops_pct": 0,
+                "gpu_bottleneck": "",
             }
 
         # Prepare output values.
@@ -632,6 +645,27 @@ class ScaleneJSON:
             torch_gpu_percent = (torch_gpu_time_sec / stats.elapsed_time) * 100
             n_gpu_percent = min(torch_gpu_percent, 100.0)
 
+        cupti_kernel_sec = stats.gpu_stats.gpu_kernel_time[fname][line_no]
+        if stats.elapsed_time > 0 and cupti_kernel_sec > 0:
+            cupti_gpu_percent = (cupti_kernel_sec / stats.elapsed_time) * 100
+            n_gpu_percent = max(n_gpu_percent, min(cupti_gpu_percent, 100.0))
+
+        n_gpu_arithmetic_intensity = 0.0
+        n_gpu_dram_bw_pct = 0.0
+        n_gpu_flops_pct = 0.0
+        gpu_bottleneck = ""
+        if cupti_kernel_sec > 0 or stats.gpu_stats.gpu_sync_count[fname][line_no] > 0:
+            n_gpu_arithmetic_intensity = stats.gpu_stats.arithmetic_intensity(
+                fname, line_no
+            )
+            n_gpu_dram_bw_pct = stats.gpu_stats.average_counter(
+                fname, line_no, GPU_COUNTER_DRAM_BW_PCT
+            )
+            n_gpu_flops_pct = stats.gpu_stats.average_counter(
+                fname, line_no, GPU_COUNTER_FLOPS_PCT
+            )
+            gpu_bottleneck = stats.gpu_stats.classify_bottleneck(fname, line_no)
+
         n_copy_b = stats.memory_stats.memcpy_samples[fname][line_no]
         if stats.elapsed_time:
             n_copy_mb_s = n_copy_b / (1024 * 1024 * stats.elapsed_time)
@@ -697,6 +731,11 @@ class ScaleneJSON:
             "n_async_concurrency_peak": n_async_concurrency_peak,
             "async_task_names": async_task_names_list,
             "is_coroutine": is_coroutine_fn,
+            "n_gpu_kernel_time_sec": cupti_kernel_sec,
+            "n_gpu_arithmetic_intensity": n_gpu_arithmetic_intensity,
+            "n_gpu_dram_bw_pct": n_gpu_dram_bw_pct,
+            "n_gpu_flops_pct": n_gpu_flops_pct,
+            "gpu_bottleneck": gpu_bottleneck,
         }
         try:
             FunctionDetail(**payload)
@@ -1133,6 +1172,7 @@ class ScaleneJSON:
             "files": {},
             "gpu": self.gpu,
             "gpu_device": self.gpu_device,
+            "cupti_gpu": profile_has_cupti_gpu_data(stats.gpu_stats.gpu_kernel_time),
             "memory": profile_memory,
             "async_profile": profile_async,
             "samples": compressed_footprint_samples if profile_memory else [],

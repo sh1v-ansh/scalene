@@ -7,7 +7,7 @@ rationale.
 
 from __future__ import annotations
 
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional, Tuple
 
 from scalene.scalene_statistics import (
     GPU_COUNTER_ACHIEVED_OCCUPANCY,
@@ -115,3 +115,26 @@ def format_gpu_bottleneck(label: str) -> str:
         GPU_BOTTLENECK_MEMORY: "mem",
         GPU_BOTTLENECK_COMPUTE: "cmp",
     }.get(label, "")
+
+
+CUPTI_CLI_EXTRA_WIDTH = 18
+
+
+def cupti_line_display_fields(line_info: Mapping[str, Any]) -> Tuple[str, str, str]:
+    """Return ``(bw/flops, ai, bottleneck)`` strings for CLI rows."""
+    bw = float(line_info.get("n_gpu_dram_bw_pct", 0) or 0)
+    flops = float(line_info.get("n_gpu_flops_pct", 0) or 0)
+    util = "" if bw < 1 and flops < 1 else f"{bw:.0f}/{flops:.0f}"
+    ai = float(line_info.get("n_gpu_arithmetic_intensity", 0) or 0)
+    ai_str = "" if ai <= 0 else f"{ai:.1f}"
+    bound = format_gpu_bottleneck(str(line_info.get("gpu_bottleneck", "") or ""))
+    return util, ai_str, bound
+
+
+def profile_has_cupti_gpu_data(gpu_kernel_time: Mapping[Any, Mapping[Any, float]]) -> bool:
+    """Return True if any line has nonzero CUPTI kernel time."""
+    for line_map in gpu_kernel_time.values():
+        for value in line_map.values():
+            if value > 0.0:
+                return True
+    return False
