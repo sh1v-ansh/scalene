@@ -59,6 +59,7 @@ from types import (
     FrameType,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Generator,
@@ -73,6 +74,9 @@ from scalene.find_browser import find_browser
 from scalene.get_module_details import _get_module_details
 from scalene.redirect_python import redirect_python
 from scalene.scalene_accelerator import ScaleneAccelerator
+
+if TYPE_CHECKING:
+    from scalene.scalene_cupti import ScaleneCUPTI
 from scalene.scalene_arguments import (
     CHILD_PROPAGATED_ARGS,
     ScaleneArguments,
@@ -230,6 +234,10 @@ class Scalene:
     __accelerator: ScaleneAccelerator | None = (
         None  # initialized after parsing arguments in `main`
     )
+    # Optional fine-grained NVIDIA GPU profiler (per-kernel timing via CUPTI).
+    # Stays None unless GPU profiling is requested and the hardware/toolkit
+    # support it; otherwise Scalene relies solely on the NVML accelerator above.
+    __cupti: "ScaleneCUPTI | None" = None
     __invalidate_queue: list[tuple[Filename, LineNumber]] = []
     __invalidate_mutex: threading.Lock
     __profiler_base: str
@@ -886,6 +894,10 @@ class Scalene:
             else:
                 gpu_load, gpu_mem_used = (0.0, 0.0)
 
+            # Collect any GPU kernels that CUPTI has finished timing since the
+            # previous tick and add them to per-line statistics.
+            Scalene._update_gpu_kernel_stats()
+
             # Drain native (C/C++) stacks captured by our C-level sigaction
             # handler. Those stacks reflect the *interrupted* user code (e.g.
             # numpy mid-call), unlike anything we could unwind from here —
@@ -1223,6 +1235,56 @@ class Scalene:
         return Scalene.__tracing.should_trace(filename, func)
 
     @staticmethod
+    def _update_gpu_kernel_stats() -> None:
+        """Collect finished GPU kernels from CUPTI into per-line statistics.
+
+        CUPTI reports each kernel's runtime asynchronously, some time after the
+        kernel actually finishes on the GPU. This flushes its buffer, drains
+        whatever kernel records have accumulated, and records them. It does
+        nothing unless CUPTI profiling is active.
+        """
+        if Scalene.__cupti is None:
+            return
+        Scalene.__cupti.flush()
+        Scalene._record_gpu_kernels(Scalene.__cupti.drain())
+        Scalene._record_gpu_sync_events(Scalene.__cupti.drain_sync_events())
+
+    @staticmethod
+    def _record_gpu_kernels(records: list) -> None:
+        """Add drained GPU kernel records to per-line GPU statistics.
+
+        Each record is a tuple from the native backend, already attributed to
+        the line of Python that launched the kernel:
+
+            (filename, lineno, device_id, duration_ns [, counters])
+
+        The first four fields are always present. ``counters``, when included,
+        is a ``dict[str, float]`` of PM Sampling values for that kernel's time
+        window (see GPU_COUNTER_* names in scalene_statistics.py).
+        """
+        gpu_stats = Scalene.__stats.gpu_stats
+        for record in records:
+            filename, lineno, _device_id, duration_ns = record[:4]
+            counters = record[4] if len(record) > 4 else {}
+            gpu_stats.record_kernel(
+                Filename(filename),
+                LineNumber(lineno),
+                duration_ns,
+                counters,
+            )
+
+    @staticmethod
+    def _record_gpu_sync_events(records: list) -> None:
+        """Add CPU-GPU synchronization events to per-line GPU statistics.
+
+        Each record is ``(filename, lineno)`` for a ``cudaDeviceSynchronize``
+        call (or equivalent) intercepted by the native backend.
+        """
+        gpu_stats = Scalene.__stats.gpu_stats
+        for filename, lineno in records:
+            gpu_stats.record_sync_event(Filename(filename), LineNumber(lineno))
+
+    @staticmethod
     def start() -> None:
         """Initiate profiling."""
         if not Scalene.__initialized:
@@ -1248,6 +1310,10 @@ class Scalene:
             and Scalene.__accelerator is not None
         ):
             Scalene.__accelerator.start_monitor()
+
+        # Begin fine-grained GPU profiling if CUPTI is available.
+        if Scalene.__cupti is not None:
+            Scalene.__cupti.start()
 
         if Scalene.__args.memory:
             from scalene import pywhere  # type: ignore
@@ -1282,6 +1348,14 @@ class Scalene:
 
         Scalene._disable_signals()
         Scalene.__stats.stop_clock()
+
+        # Do one final CUPTI collection before shutting it down. Kernels that
+        # finish between the last tick and teardown would otherwise be lost,
+        # which would systematically drop the final kernels of short programs.
+        if Scalene.__cupti is not None:
+            Scalene._update_gpu_kernel_stats()
+            Scalene.__cupti.stop()
+
         if Scalene.__args.outfile:
             Scalene.__profile_filename = Filename(
                 os.path.join(
@@ -1725,6 +1799,15 @@ class Scalene:
                     from scalene.scalene_neuron import ScaleneNeuron
 
                     Scalene.__accelerator = ScaleneNeuron()
+
+                # In addition to the coarse NVML stats above, try to enable
+                # fine-grained per-kernel GPU profiling via CUPTI. This is a
+                # no-op on hardware or installations that do not support it.
+                from scalene.scalene_cupti import ScaleneCUPTI
+
+                cupti = ScaleneCUPTI()
+                if cupti.is_available():
+                    Scalene.__cupti = cupti
 
             assert Scalene.__accelerator is not None
             Scalene.__output.gpu = Scalene.__accelerator.has_gpu()

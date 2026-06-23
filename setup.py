@@ -521,6 +521,87 @@ def native_unwind_extension():
 
 native_unwind = native_unwind_extension()
 
+
+def find_cuda():
+    """Locate a CUDA toolkit that ships CUPTI; returns build settings if present, otherwise None.
+
+    Detection order: CUDA_PATH / CUDA_HOME / CUDA_ROOT env vars, then ``nvcc`` on
+    PATH, then the default Linux install location. CUPTI lives under
+    ``extras/CUPTI`` (and, on newer toolkits, alongside the main include/lib).
+    """
+    import shutil
+
+    candidates = []
+    for var in ("CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"):
+        if environ.get(var):
+            candidates.append(environ[var])
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        # <cuda>/bin/nvcc -> <cuda>
+        candidates.append(path.dirname(path.dirname(nvcc)))
+    if sys.platform != "win32":
+        candidates.append("/usr/local/cuda")
+
+    for root in candidates:
+        if not root or not path.isdir(root):
+            continue
+        cupti_inc_candidates = [
+            path.join(root, "extras", "CUPTI", "include"),
+            path.join(root, "include"),  # newer CUDA layouts ship cupti.h here
+        ]
+        cupti_inc = next(
+            (d for d in cupti_inc_candidates if path.exists(path.join(d, "cupti.h"))),
+            None,
+        )
+        if cupti_inc is None:
+            continue
+        if sys.platform == "win32":
+            lib_candidates = [
+                path.join(root, "extras", "CUPTI", "lib64"),
+                path.join(root, "extras", "CUPTI", "lib", "x64"),
+                path.join(root, "lib", "x64"),
+            ]
+        else:
+            lib_candidates = [
+                path.join(root, "extras", "CUPTI", "lib64"),
+                path.join(root, "lib64"),
+                path.join(root, "lib"),
+            ]
+        library_dirs = [d for d in lib_candidates if path.isdir(d)]
+        return {
+            "root": root,
+            "include_dirs": [path.join(root, "include"), cupti_inc],
+            "library_dirs": library_dirs,
+            # cudart is required for CUPTI activity/callback registration.
+            "libraries": ["cupti", "cudart"],
+        }
+    return None
+
+
+def cupti_extension():
+    """scalene.scalene_cupti_backend: CUPTI-based GPU profiler backend.
+
+    Built only when a CUDA toolkit with CUPTI is detected. Otherwise Scalene
+    installs without it and the Python wrapper (scalene_cupti.py) falls back to
+    NVML-only GPU statistics.
+    """
+    cuda = find_cuda()
+    if cuda is None:
+        print("CUDA/CUPTI not found; building Scalene without the CUPTI GPU backend.")
+        return None
+    print(f"CUDA/CUPTI found at {cuda['root']}; building the CUPTI GPU backend.")
+    return Extension(
+        "scalene.scalene_cupti_backend",
+        sources=["scalene/scalene_cupti_backend.cpp"],
+        include_dirs=[".", "src", "src/include"] + cuda["include_dirs"],
+        library_dirs=cuda["library_dirs"],
+        libraries=cuda["libraries"],
+        extra_compile_args=extra_compile_args(),
+        extra_link_args=get_extra_link_args(),
+        py_limited_api=False,
+        language="c++",
+    )
+
 # If we're testing packaging, build using a ".devN" suffix in the version number,
 # so that we can upload new files (as testpypi/pypi don't allow re-uploading files with
 # the same name as previously uploaded).
@@ -550,6 +631,14 @@ def bdist_wheel_options():
     return {}
 
 
+# Always-built extensions. The CUPTI backend is appended only when a CUDA
+# toolkit with CUPTI is detected, so installs without CUDA are unaffected.
+ext_modules = [get_line_atomic, pywhere, native_unwind]
+_cupti_ext = cupti_extension()
+if _cupti_ext is not None:
+    ext_modules.append(_cupti_ext)
+
+
 setup(
     version=scalene_version + dev_build,
     packages=find_packages(),
@@ -558,7 +647,7 @@ setup(
         "egg_info": EggInfoCommand,
         "build_ext": BuildExtCommand,
     },
-    ext_modules=[get_line_atomic, pywhere, native_unwind],  # Now supported on all platforms
+    ext_modules=ext_modules,
     include_package_data=True,
     options={"bdist_wheel": bdist_wheel_options()},
 )

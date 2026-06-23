@@ -1,0 +1,204 @@
+"""GPU integration tests for the CUPTI backend (Chunk A).
+
+These tests require:
+  * An NVIDIA GPU with compute capability >= 7.0 (Volta or newer)
+  * CUDA toolkit with CUPTI installed
+  * The scalene_cupti_backend extension built (pip install -e .)
+
+Run locally:
+    pytest tests/test_cupti_backend_gpu.py -v -m gpu
+
+Skip on machines without CUDA:
+    pytest tests/test_cupti_backend_gpu.py -v
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SMOKE_SCRIPT = REPO_ROOT / "test" / "cupti_smoke.py"
+
+
+def _cuda_available() -> bool:
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except ImportError:
+        return False
+
+
+def _compute_capability() -> tuple[int, int] | None:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        major, minor = torch.cuda.get_device_capability(0)
+        return int(major), int(minor)
+    except ImportError:
+        return None
+
+
+def _cupti_backend_built() -> bool:
+    return importlib.util.find_spec("scalene.scalene_cupti_backend") is not None
+
+
+def _cupti_supported() -> bool:
+    if not _cuda_available() or not _cupti_backend_built():
+        return False
+    cc = _compute_capability()
+    return cc is not None and cc >= (7, 0)
+
+
+requires_gpu = pytest.mark.skipif(
+    not _cuda_available(),
+    reason="CUDA GPU not available",
+)
+
+requires_cupti = pytest.mark.skipif(
+    not _cupti_supported(),
+    reason="CUPTI backend not built or GPU is below Volta (compute 7.0)",
+)
+
+pytestmark_gpu = pytest.mark.gpu
+
+
+@requires_gpu
+@requires_cupti
+@pytestmark_gpu
+class TestCuptiBackendModule:
+    def test_backend_import_and_version(self) -> None:
+        from scalene import scalene_cupti_backend as backend
+
+        assert backend.is_available()
+        assert backend.version() > 0
+
+    def test_start_flush_drain_lifecycle(self) -> None:
+        from scalene import scalene_cupti_backend as backend
+
+        backend.start()
+        try:
+            import torch
+
+            x = torch.randn(512, 512, device="cuda")
+            y = x @ x.T
+            torch.cuda.synchronize()
+            _ = float(y[0, 0])
+
+            backend.flush()
+            records = backend.drain()
+        finally:
+            backend.stop()
+
+        assert isinstance(records, list)
+        assert len(records) > 0
+        filename, lineno, device_id, duration_ns = records[0][:4]
+        assert isinstance(filename, str)
+        assert isinstance(lineno, int)
+        assert isinstance(device_id, int)
+        assert duration_ns > 0
+
+
+@requires_gpu
+@requires_cupti
+@pytestmark_gpu
+class TestCuptiWrapper:
+    def test_wrapper_available_on_supported_gpu(self) -> None:
+        from scalene.scalene_cupti import ScaleneCUPTI
+
+        cupti = ScaleneCUPTI()
+        assert cupti.is_available()
+        assert cupti.supports_pm_sampling()
+        assert cupti.num_gpus() >= 1
+
+
+@requires_gpu
+@requires_cupti
+@pytestmark_gpu
+class TestCuptiStatisticsIntegration:
+    def test_cupti_attributes_kernels_to_python_line(self) -> None:
+        """Full Chunk A path: CUPTI drain -> GPUStatistics on the correct line."""
+        import inspect
+
+        import torch
+        from scalene.scalene_cupti import ScaleneCUPTI
+        from scalene.scalene_statistics import Filename, GPUStatistics, LineNumber
+
+        cupti = ScaleneCUPTI()
+        gpu = GPUStatistics()
+
+        source, start_line = inspect.getsourcelines(
+            TestCuptiStatisticsIntegration.test_cupti_attributes_kernels_to_python_line
+        )
+        expected_line = None
+        for offset, text in enumerate(source):
+            if "CUPTI_ATTR_TEST" in text:
+                expected_line = start_line + offset
+                break
+        assert expected_line is not None
+
+        this_file = Filename(str(Path(__file__).resolve()))
+
+        cupti.start()
+        try:
+            x = torch.randn(512, 512, device="cuda")
+            for _ in range(3):
+                y = x @ x.T  # CUPTI_ATTR_TEST
+            torch.cuda.synchronize()
+
+            cupti.flush()
+            records = cupti.drain()
+            sync_events = cupti.drain_sync_events()
+
+            for record in records:
+                filename, lineno, _device_id, duration_ns = record[:4]
+                counters = record[4] if len(record) > 4 else {}
+                gpu.record_kernel(
+                    Filename(filename),
+                    LineNumber(lineno),
+                    duration_ns,
+                    counters,
+                )
+            for filename, lineno in sync_events:
+                gpu.record_sync_event(Filename(filename), LineNumber(lineno))
+        finally:
+            cupti.stop()
+
+        assert len(records) > 0
+        assert gpu.gpu_kernel_time[this_file][LineNumber(expected_line)] > 0.0
+        assert sum(gpu.gpu_sync_count[this_file].values()) >= 1.0
+
+
+@requires_gpu
+@requires_cupti
+@pytestmark_gpu
+class TestCuptiSmokeScript:
+    def test_smoke_script_runs_under_scalene(self, tmp_path: Path) -> None:
+        """Ensure scalene run --gpu completes on the smoke workload."""
+        outfile = tmp_path / "cupti-smoke.json"
+        cmd = [
+            sys.executable,
+            "-m",
+            "scalene",
+            "run",
+            "--gpu",
+            "-o",
+            str(outfile),
+            str(SMOKE_SCRIPT),
+        ]
+        result = subprocess.run(
+            cmd,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
+        assert outfile.is_file()

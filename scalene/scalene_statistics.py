@@ -469,6 +469,44 @@ class MemoryStatistics:
         self.per_line_footprint_samples.clear()
 
 
+# ---------------------------------------------------------------------------
+# CUPTI performance counter names
+#
+# Raw hardware counter names from NVIDIA's PM Sampling API. The native backend
+# checks which names the current GPU and CUDA version support; counters that
+# are unavailable on a given machine are simply omitted from kernel records.
+# ---------------------------------------------------------------------------
+
+# Roofline model inputs: floating-point operations divided by bytes moved.
+GPU_COUNTER_DRAM_BYTES = "dram__bytes.sum"
+GPU_COUNTER_FP32_OPS = "smsp__sass_thread_inst_executed_op_fp32_pred_on.sum"
+
+# Utilization and throughput metrics used when classifying bottlenecks.
+GPU_COUNTER_SM_CYCLES = "sm__cycles_active.sum"
+GPU_COUNTER_ACHIEVED_OCCUPANCY = "sm__warps_active.avg.pct_of_peak_sustained_active"
+GPU_COUNTER_L2_HIT_RATE = "lts__t_sector_hit_rate.pct"
+GPU_COUNTER_DRAM_BW_PCT = "dram__throughput.avg.pct_of_peak_sustained_active"
+GPU_COUNTER_FLOPS_PCT = "sm__throughput.avg.pct_of_peak_sustained_active"
+GPU_COUNTER_TENSOR_CORE_PCT = (
+    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"
+)
+# Some newer GPUs (e.g. RTX 50-series) expose this name instead; the native
+# backend picks whichever name cuptiPmSamplingGetCounterAvailability reports.
+GPU_COUNTER_TENSOR_CORE_PCT_ALT = (
+    "sm__pipe_tc_cycles_active.avg.pct_of_peak_sustained_active"
+)
+GPU_COUNTER_SYNC_STALL_RATIO = (
+    "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio"
+)
+GPU_COUNTER_ATOMIC_STALL_RATIO = (
+    "smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio"
+)
+
+# Kernels whose GPU runtime is below this threshold are treated as launch-
+# overhead bound rather than being analyzed with the roofline model.
+GPU_SHORT_KERNEL_THRESHOLD_NS = 10_000  # 10 microseconds
+
+
 class GPUStatistics:
     """Statistics related to GPU usage."""
 
@@ -491,12 +529,75 @@ class GPUStatistics:
         # How many GPU samples have been collected
         self.total_gpu_samples: float = 0.0
 
+        # Total time, in seconds, that GPU kernels launched from each source
+        # line spent running on the GPU. Populated from CUPTI kernel timing
+        # records when fine-grained GPU profiling is active.
+        self.gpu_kernel_time: dict[Any, dict[Any, float]] = defaultdict(
+            lambda: defaultdict(float)
+        )
+
+        # Accumulated PM Sampling counter values per source line. Each inner
+        # dict maps a counter name (see GPU_COUNTER_* above) to the running
+        # sum of raw values observed for kernels attributed to that line.
+        self.gpu_counter_samples: dict[Any, dict[Any, dict[str, float]]] = (
+            defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
+        )
+
+        # How many times cudaDeviceSynchronize (or equivalent) was called from
+        # each source line. High counts indicate CPU-GPU synchronization cost.
+        self.gpu_sync_count: dict[Any, dict[Any, float]] = defaultdict(
+            lambda: defaultdict(float)
+        )
+
+        # Number of very short GPU kernels launched from each source line.
+        # Used to flag lines that are bound by kernel launch overhead.
+        self.gpu_short_kernel_count: dict[Any, dict[Any, float]] = defaultdict(
+            lambda: defaultdict(float)
+        )
+
     def clear(self) -> None:
         """Reset all GPU statistics."""
         self.gpu_samples.clear()
         self.n_gpu_samples.clear()
         self.gpu_mem_samples.clear()
         self.total_gpu_samples = 0.0
+        self.gpu_kernel_time.clear()
+        self.gpu_counter_samples.clear()
+        self.gpu_sync_count.clear()
+        self.gpu_short_kernel_count.clear()
+
+    def arithmetic_intensity(
+        self, filename: Any, lineno: Any
+    ) -> float:
+        """Return FLOPs per byte moved for a source line (roofline x-axis).
+
+        Computed from accumulated PM Sampling counters. Returns 0.0 when no
+        byte-movement data has been recorded for the line.
+        """
+        counters = self.gpu_counter_samples[filename][lineno]
+        bytes_moved = counters.get(GPU_COUNTER_DRAM_BYTES, 0.0)
+        if bytes_moved <= 0.0:
+            return 0.0
+        fp32_ops = counters.get(GPU_COUNTER_FP32_OPS, 0.0)
+        return fp32_ops / bytes_moved
+
+    def record_kernel(
+        self,
+        filename: Any,
+        lineno: Any,
+        duration_ns: int,
+        counters: dict[str, float] | None = None,
+    ) -> None:
+        """Accumulate one finished GPU kernel attributed to a source line."""
+        self.gpu_kernel_time[filename][lineno] += duration_ns / 1_000_000_000
+        if duration_ns < GPU_SHORT_KERNEL_THRESHOLD_NS:
+            self.gpu_short_kernel_count[filename][lineno] += 1.0
+        for metric, value in (counters or {}).items():
+            self.gpu_counter_samples[filename][lineno][metric] += value
+
+    def record_sync_event(self, filename: Any, lineno: Any) -> None:
+        """Record one CPU-GPU synchronization call at a source line."""
+        self.gpu_sync_count[filename][lineno] += 1.0
 
 
 class AsyncStatistics:
@@ -616,6 +717,10 @@ class ScaleneStatistics:
             "gpu_stats.n_gpu_samples",
             "gpu_stats.gpu_mem_samples",
             "gpu_stats.total_gpu_samples",
+            "gpu_stats.gpu_kernel_time",
+            "gpu_stats.gpu_counter_samples",
+            "gpu_stats.gpu_sync_count",
+            "gpu_stats.gpu_short_kernel_count",
             "memory_stats.memory_malloc_count",
             "memory_stats.memory_free_count",
         ]
@@ -791,6 +896,21 @@ class ScaleneStatistics:
             fn_stats.gpu_stats.gpu_mem_samples[fn_name][
                 first_line_no
             ] += self.gpu_stats.gpu_mem_samples[filename][line_no]
+            fn_stats.gpu_stats.gpu_kernel_time[fn_name][
+                first_line_no
+            ] += self.gpu_stats.gpu_kernel_time[filename][line_no]
+            for metric, value in self.gpu_stats.gpu_counter_samples[filename][
+                line_no
+            ].items():
+                fn_stats.gpu_stats.gpu_counter_samples[fn_name][first_line_no][
+                    metric
+                ] += value
+            fn_stats.gpu_stats.gpu_sync_count[fn_name][
+                first_line_no
+            ] += self.gpu_stats.gpu_sync_count[filename][line_no]
+            fn_stats.gpu_stats.gpu_short_kernel_count[fn_name][
+                first_line_no
+            ] += self.gpu_stats.gpu_short_kernel_count[filename][line_no]
             fn_stats.cpu_stats.cpu_utilization[fn_name][
                 first_line_no
             ] += self.cpu_stats.cpu_utilization[filename][line_no]
@@ -883,6 +1003,17 @@ class ScaleneStatistics:
             for lineno in src[filename]:
                 v = src[filename][lineno]
                 dest[filename][lineno] += v  # type: ignore
+
+    @staticmethod
+    def increment_gpu_counter_samples(
+        dest: dict[Any, dict[Any, dict[str, float]]],
+        src: dict[Any, dict[Any, dict[str, float]]],
+    ) -> None:
+        """Merge per-line PM counter sums from one stats object into another."""
+        for filename in src:
+            for lineno in src[filename]:
+                for metric, value in src[filename][lineno].items():
+                    dest[filename][lineno][metric] += value
 
     @staticmethod
     def increment_cpu_utilization(
@@ -999,6 +1130,19 @@ class ScaleneStatistics:
                 )
                 self.increment_per_line_samples(
                     self.gpu_stats.gpu_mem_samples, x.gpu_stats.gpu_mem_samples
+                )
+                self.increment_per_line_samples(
+                    self.gpu_stats.gpu_kernel_time, x.gpu_stats.gpu_kernel_time
+                )
+                self.increment_gpu_counter_samples(
+                    self.gpu_stats.gpu_counter_samples, x.gpu_stats.gpu_counter_samples
+                )
+                self.increment_per_line_samples(
+                    self.gpu_stats.gpu_sync_count, x.gpu_stats.gpu_sync_count
+                )
+                self.increment_per_line_samples(
+                    self.gpu_stats.gpu_short_kernel_count,
+                    x.gpu_stats.gpu_short_kernel_count,
                 )
                 self.increment_per_line_samples(
                     self.memory_stats.memcpy_samples, x.memory_stats.memcpy_samples
