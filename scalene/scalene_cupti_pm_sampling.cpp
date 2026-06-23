@@ -112,7 +112,7 @@ const MetricSlot kMetricSlots[] = {
      false},
     {"sm__throughput.avg.pct_of_peak_sustained_active", kSmThroughputCandidates,
      false},
-    {"dram__bytes.sum", kDramBytesCandidates, true},
+    {"dram__bytes.sum", kDramBytesCandidates, false},
     {"smsp__sass_thread_inst_executed_op_ffma_pred_on.sum", kFfmaCandidates,
      false},
     {"sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
@@ -193,34 +193,7 @@ bool load_counter_availability(int device_index) {
   return true;
 }
 
-bool create_config_image() {
-  CUpti_Profiler_Host_Initialize_Params host_init = {
-      CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
-  host_init.profilerType = CUPTI_PROFILER_TYPE_PM_SAMPLING;
-  host_init.pChipName = g_chip_name.c_str();
-  host_init.pCounterAvailabilityImage =
-      g_counter_availability_image.empty()
-          ? nullptr
-          : g_counter_availability_image.data();
-  if (!cupti_ok(cuptiProfilerHostInitialize(&host_init))) {
-    return false;
-  }
-  CUpti_Profiler_Host_Object *host = host_init.pHostObject;
-
-  g_metric_names.clear();
-  g_metric_storage.clear();
-  g_metric_canonical.clear();
-  for (const MetricSlot &slot : kMetricSlots) {
-    add_metric_slot(host, slot);
-  }
-  if (g_metric_names.empty()) {
-    CUpti_Profiler_Host_Deinitialize_Params deinit = {
-        CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
-    deinit.pHostObject = host;
-    cuptiProfilerHostDeinitialize(&deinit);
-    return false;
-  }
-
+bool finalize_config_image(CUpti_Profiler_Host_Object *host) {
   CUpti_Profiler_Host_GetConfigImageSize_Params size_params = {
       CUpti_Profiler_Host_GetConfigImageSize_Params_STRUCT_SIZE};
   size_params.pHostObject = host;
@@ -234,15 +207,54 @@ bool create_config_image() {
   image_params.pHostObject = host;
   image_params.pConfigImage = g_config_image.data();
   image_params.configImageSize = g_config_image.size();
-  if (!cupti_ok(cuptiProfilerHostGetConfigImage(&image_params))) {
-    return false;
-  }
+  return cupti_ok(cuptiProfilerHostGetConfigImage(&image_params));
+}
 
+void deinit_host_object(CUpti_Profiler_Host_Object *host) {
+  if (host == nullptr) {
+    return;
+  }
   CUpti_Profiler_Host_Deinitialize_Params deinit = {
       CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
   deinit.pHostObject = host;
   cuptiProfilerHostDeinitialize(&deinit);
-  return true;
+}
+
+bool populate_metrics(CUpti_Profiler_Host_Object *host, size_t num_slots) {
+  g_metric_names.clear();
+  g_metric_storage.clear();
+  g_metric_canonical.clear();
+  const size_t max_slots = sizeof(kMetricSlots) / sizeof(kMetricSlots[0]);
+  for (size_t i = 0; i < num_slots && i < max_slots; ++i) {
+    add_metric_slot(host, kMetricSlots[i]);
+  }
+  return !g_metric_names.empty();
+}
+
+bool create_config_image() {
+  const size_t max_slots = sizeof(kMetricSlots) / sizeof(kMetricSlots[0]);
+  // Counter groups that fit in HW vary by chip; peel off slots until config builds.
+  for (size_t num_slots = max_slots; num_slots >= 1; --num_slots) {
+    CUpti_Profiler_Host_Initialize_Params host_init = {
+        CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
+    host_init.profilerType = CUPTI_PROFILER_TYPE_PM_SAMPLING;
+    host_init.pChipName = g_chip_name.c_str();
+    host_init.pCounterAvailabilityImage =
+        g_counter_availability_image.empty()
+            ? nullptr
+            : g_counter_availability_image.data();
+    if (!cupti_ok(cuptiProfilerHostInitialize(&host_init))) {
+      return false;
+    }
+    CUpti_Profiler_Host_Object *host = host_init.pHostObject;
+    const bool ok =
+        populate_metrics(host, num_slots) && finalize_config_image(host);
+    deinit_host_object(host);
+    if (ok) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool init_host_object() {
@@ -258,6 +270,10 @@ bool init_host_object() {
     return false;
   }
   g_host_object = host_init.pHostObject;
+  // Host used at evaluation time must include the same metrics as the config.
+  for (const char *name : g_metric_names) {
+    try_add_metric(g_host_object, name);
+  }
   return true;
 }
 

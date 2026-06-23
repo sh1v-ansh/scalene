@@ -33,18 +33,26 @@ def main() -> None:
         cupti.stop()
 
     total_ns = sum(r[3] for r in records)
-    with_counters = [r for r in records if len(r) > 4 and r[4]]
+    with_field = [r for r in records if len(r) > 4]
+    with_counters = [r for r in with_field if r[4]]
     print(f"kernels drained: {len(records)}, total_ns={total_ns}")
-    print(f"kernels with PM counters: {len(with_counters)}")
+    print(f"kernels with counter dict: {len(with_field)}")
+    print(f"kernels with nonempty counters: {len(with_counters)}")
     if with_counters:
         sample = with_counters[0][4]
         print(f"sample counter keys ({len(sample)}):")
         for key in sorted(sample):
             print(f"  {key}: {sample[key]:.4g}")
     else:
-        print("no PM counters attached (timestamp mismatch or PM inactive)")
-        if records:
+        print("no PM counters attached")
+        if not with_field:
+            print(
+                "PM Sampling did not start (run PowerShell as Administrator, "
+                "or enable GPU performance counters in NVIDIA Control Panel)."
+            )
+        elif records:
             print("first record:", records[0][:4])
+            print("empty counter dict on first kernel with field:", with_field[0][4])
     sys.exit(0 if with_counters else 2)
 
 
