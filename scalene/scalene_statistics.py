@@ -555,6 +555,11 @@ class GPUStatistics:
             lambda: defaultdict(float)
         )
 
+        # Total kernels finished and attributed to each source line.
+        self.gpu_kernel_count: dict[Any, dict[Any, float]] = defaultdict(
+            lambda: defaultdict(float)
+        )
+
     def clear(self) -> None:
         """Reset all GPU statistics."""
         self.gpu_samples.clear()
@@ -565,6 +570,27 @@ class GPUStatistics:
         self.gpu_counter_samples.clear()
         self.gpu_sync_count.clear()
         self.gpu_short_kernel_count.clear()
+        self.gpu_kernel_count.clear()
+
+    def average_counter(self, filename: Any, lineno: Any, metric: str) -> float:
+        """Return the mean accumulated value for one PM counter on a line."""
+        count = self.gpu_kernel_count[filename][lineno]
+        if count <= 0.0:
+            return 0.0
+        return self.gpu_counter_samples[filename][lineno].get(metric, 0.0) / count
+
+    def classify_bottleneck(self, filename: Any, lineno: Any) -> str:
+        """Classify the dominant GPU bottleneck at a source line."""
+        from scalene.scalene_gpu_bottleneck import classify_gpu_bottleneck
+
+        counters = self.gpu_counter_samples[filename][lineno]
+        return classify_gpu_bottleneck(
+            sync_count=self.gpu_sync_count[filename][lineno],
+            kernel_count=self.gpu_kernel_count[filename][lineno],
+            short_kernel_count=self.gpu_short_kernel_count[filename][lineno],
+            arithmetic_intensity=self.arithmetic_intensity(filename, lineno),
+            counters=counters,
+        )
 
     def arithmetic_intensity(
         self, filename: Any, lineno: Any
@@ -590,6 +616,7 @@ class GPUStatistics:
     ) -> None:
         """Accumulate one finished GPU kernel attributed to a source line."""
         self.gpu_kernel_time[filename][lineno] += duration_ns / 1_000_000_000
+        self.gpu_kernel_count[filename][lineno] += 1.0
         if duration_ns < GPU_SHORT_KERNEL_THRESHOLD_NS:
             self.gpu_short_kernel_count[filename][lineno] += 1.0
         for metric, value in (counters or {}).items():
@@ -721,6 +748,7 @@ class ScaleneStatistics:
             "gpu_stats.gpu_counter_samples",
             "gpu_stats.gpu_sync_count",
             "gpu_stats.gpu_short_kernel_count",
+            "gpu_stats.gpu_kernel_count",
             "memory_stats.memory_malloc_count",
             "memory_stats.memory_free_count",
         ]
@@ -911,6 +939,9 @@ class ScaleneStatistics:
             fn_stats.gpu_stats.gpu_short_kernel_count[fn_name][
                 first_line_no
             ] += self.gpu_stats.gpu_short_kernel_count[filename][line_no]
+            fn_stats.gpu_stats.gpu_kernel_count[fn_name][
+                first_line_no
+            ] += self.gpu_stats.gpu_kernel_count[filename][line_no]
             fn_stats.cpu_stats.cpu_utilization[fn_name][
                 first_line_no
             ] += self.cpu_stats.cpu_utilization[filename][line_no]
@@ -1143,6 +1174,9 @@ class ScaleneStatistics:
                 self.increment_per_line_samples(
                     self.gpu_stats.gpu_short_kernel_count,
                     x.gpu_stats.gpu_short_kernel_count,
+                )
+                self.increment_per_line_samples(
+                    self.gpu_stats.gpu_kernel_count, x.gpu_stats.gpu_kernel_count
                 )
                 self.increment_per_line_samples(
                     self.memory_stats.memcpy_samples, x.memory_stats.memcpy_samples

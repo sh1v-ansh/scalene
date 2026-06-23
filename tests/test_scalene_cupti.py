@@ -68,6 +68,7 @@ class TestGPUStatistics:
         gpu.gpu_counter_samples["f.py"][1][GPU_COUNTER_DRAM_BYTES] = 100.0
         gpu.gpu_sync_count["f.py"][1] = 3.0
         gpu.gpu_short_kernel_count["f.py"][1] = 2.0
+        gpu.gpu_kernel_count["f.py"][1] = 5.0
 
         gpu.clear()
 
@@ -75,6 +76,7 @@ class TestGPUStatistics:
         assert dict(gpu.gpu_counter_samples) == {}
         assert dict(gpu.gpu_sync_count) == {}
         assert dict(gpu.gpu_short_kernel_count) == {}
+        assert dict(gpu.gpu_kernel_count) == {}
 
     def test_arithmetic_intensity(self) -> None:
         gpu = GPUStatistics()
@@ -186,6 +188,7 @@ class TestGPUStatisticsRecording:
         gpu = GPUStatistics()
         gpu.record_kernel(Filename("train.py"), LineNumber(42), 5_000_000)
         assert gpu.gpu_kernel_time[Filename("train.py")][LineNumber(42)] == pytest.approx(0.005)
+        assert gpu.gpu_kernel_count[Filename("train.py")][LineNumber(42)] == 1.0
         assert gpu.gpu_short_kernel_count[Filename("train.py")][LineNumber(42)] == 0.0
 
     def test_record_kernel_short_kernel(self) -> None:
