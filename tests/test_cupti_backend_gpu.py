@@ -145,7 +145,7 @@ class TestCuptiStatisticsIntegration:
         )
         expected_line = None
         for offset, text in enumerate(source):
-            if "CUPTI_ATTR_TEST" in text:
+            if text.strip().startswith("y = x @ x.T"):
                 expected_line = start_line + offset
                 break
         assert expected_line is not None
@@ -156,7 +156,7 @@ class TestCuptiStatisticsIntegration:
         try:
             x = torch.randn(512, 512, device="cuda")
             for _ in range(3):
-                y = x @ x.T  # CUPTI_ATTR_TEST
+                y = x @ x.T  # CUPTI_ATTR_MATMUL
             torch.cuda.synchronize()
 
             cupti.flush()

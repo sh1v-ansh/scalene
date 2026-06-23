@@ -82,28 +82,57 @@ static bool frame_should_be_skipped(const char *filename) {
   if (filename == nullptr || filename[0] == '\0') {
     return true;
   }
-  if (std::strstr(filename, "scalene") != nullptr) {
+  if (filename[0] == '<') {
     return true;
   }
-  if (filename[0] == '<') {
+  // Skip Scalene package modules, not every path that happens to contain the
+  // substring "scalene" (e.g. this repo's test/ directory lives under
+  // .../scalene/test/).
+  if (std::strstr(filename, "site-packages\\scalene\\") != nullptr ||
+      std::strstr(filename, "site-packages/scalene/") != nullptr ||
+      std::strstr(filename, "dist-packages/scalene/") != nullptr ||
+      std::strstr(filename, "\\scalene\\scalene\\") != nullptr ||
+      std::strstr(filename, "/scalene/scalene/") != nullptr) {
     return true;
   }
   return false;
 }
 
 // Return the innermost Python source line that is not Scalene internals.
-static bool get_python_location(std::string &filename, int &lineno) {
-  if (!Py_IsInitialized()) {
-    return false;
+static bool is_library_frame(const char *filename) {
+  if (filename == nullptr || filename[0] == '\0') {
+    return true;
   }
+  // Prefer the user's script over frames inside installed packages.
+  if (std::strstr(filename, "site-packages") != nullptr ||
+      std::strstr(filename, "dist-packages") != nullptr) {
+    return true;
+  }
+  if (std::strstr(filename, "Lib\\site-packages") != nullptr ||
+      std::strstr(filename, "Lib/site-packages") != nullptr) {
+    return true;
+  }
+  return false;
+}
 
-  PyGILState_STATE gil = PyGILState_Ensure();
+static bool is_harness_frame(const char *filename) {
+  if (filename == nullptr) {
+    return true;
+  }
+  return std::strstr(filename, "runpy.py") != nullptr ||
+         std::strstr(filename, "_pytest") != nullptr ||
+         std::strstr(filename, "\\pytest\\") != nullptr ||
+         std::strstr(filename, "/pytest/") != nullptr ||
+         std::strstr(filename, "unittest") != nullptr;
+}
 
-  bool found = false;
-  PyThreadState *thread_state = PyGILState_GetThisThreadState();
-  PyFrameObject *frame =
-      thread_state ? PyThreadState_GetFrame(thread_state) : nullptr;
+static bool frame_is_attributable(const char *filename) {
+  return !frame_should_be_skipped(filename) && !is_library_frame(filename) &&
+         !is_harness_frame(filename);
+}
 
+static bool walk_frame_stack(PyFrameObject *frame, std::string &filename,
+                             int &lineno) {
   while (frame != nullptr) {
 #if PY_VERSION_HEX >= 0x03090000
     PyCodeObject *code = PyFrame_GetCode(frame);
@@ -118,7 +147,7 @@ static bool get_python_location(std::string &filename, int &lineno) {
     PyObject *filename_obj = PyUnicode_AsASCIIString(code->co_filename);
     if (filename_obj != nullptr) {
       const char *fname = PyBytes_AsString(filename_obj);
-      if (fname != nullptr && !frame_should_be_skipped(fname)) {
+      if (fname != nullptr && frame_is_attributable(fname)) {
         filename = fname;
 #if PY_VERSION_HEX >= 0x030B0000
         int line = PyFrame_GetLineNumber(frame);
@@ -129,10 +158,14 @@ static bool get_python_location(std::string &filename, int &lineno) {
 #else
         lineno = PyFrame_GetLineNumber(frame);
 #endif
-        found = true;
         Py_DECREF(filename_obj);
         Py_DECREF(code);
-        break;
+#if PY_VERSION_HEX >= 0x03090000
+        Py_DECREF(frame);
+#else
+        Py_DECREF(frame);
+#endif
+        return true;
       }
       Py_DECREF(filename_obj);
     }
@@ -153,6 +186,69 @@ static bool get_python_location(std::string &filename, int &lineno) {
   if (frame != nullptr) {
     Py_DECREF(frame);
   }
+  return false;
+}
+
+static bool get_location_from_thread(PyThreadState *thread_state,
+                                     std::string &filename, int &lineno) {
+  if (thread_state == nullptr) {
+    return false;
+  }
+  PyFrameObject *frame = PyThreadState_GetFrame(thread_state);
+  if (frame == nullptr) {
+    return false;
+  }
+  return walk_frame_stack(frame, filename, lineno);
+}
+
+static bool get_python_location(std::string &filename, int &lineno) {
+  if (!Py_IsInitialized()) {
+    return false;
+  }
+
+  PyGILState_STATE gil = PyGILState_Ensure();
+
+  bool found = false;
+  PyThreadState *current = PyGILState_GetThisThreadState();
+  if (get_location_from_thread(current, filename, lineno)) {
+    found = true;
+  }
+
+  // CUPTI callbacks often run on CUDA driver threads with no Python stack.
+  // Walk every interpreter thread (main thread first) to find the frame that
+  // launched the kernel.
+  if (!found) {
+    PyInterpreterState *interp = PyInterpreterState_Main();
+    if (interp != nullptr) {
+      PyThreadState *main_thread = nullptr;
+      for (PyThreadState *thread_state = PyInterpreterState_ThreadHead(interp);
+           thread_state != nullptr;
+           thread_state = PyThreadState_Next(thread_state)) {
+        if (main_thread == nullptr || main_thread->id > thread_state->id) {
+          main_thread = thread_state;
+        }
+      }
+
+      if (main_thread != nullptr && main_thread != current &&
+          get_location_from_thread(main_thread, filename, lineno)) {
+        found = true;
+      }
+
+      if (!found) {
+        for (PyThreadState *thread_state = PyInterpreterState_ThreadHead(interp);
+             thread_state != nullptr;
+             thread_state = PyThreadState_Next(thread_state)) {
+          if (thread_state == current || thread_state == main_thread) {
+            continue;
+          }
+          if (get_location_from_thread(thread_state, filename, lineno)) {
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+  }
 
   PyGILState_Release(gil);
   return found;
@@ -160,23 +256,50 @@ static bool get_python_location(std::string &filename, int &lineno) {
 
 static SourceLine current_python_line() {
   SourceLine line{"<unknown>", 0};
-  get_python_location(line.filename, line.lineno);
+  if (!get_python_location(line.filename, line.lineno)) {
+    line.filename = "<unknown>";
+    line.lineno = 0;
+  }
   return line;
 }
 
-static void store_launch_attribution(uint32_t correlation_id) {
+static void store_launch_attribution(uint32_t correlation_id,
+                                     SourceLine line) {
   if (correlation_id == 0) {
     return;
   }
-  SourceLine line = current_python_line();
   std::lock_guard<std::mutex> lock(g_correlation_mutex);
   g_correlation_map[correlation_id] = std::move(line);
 }
 
-static void record_sync_event() {
-  SourceLine line = current_python_line();
+static void record_sync_event(SourceLine line) {
   std::lock_guard<std::mutex> lock(g_sync_mutex);
   g_sync_events.push_back(std::move(line));
+}
+
+// correlationData is shared storage between the ENTER and EXIT callbacks for
+// one API invocation. Stash the Python line at ENTER (while the caller still
+// has a stack) and read it back at EXIT when correlationId is valid.
+static void stash_line_for_callback(const CUpti_CallbackData *cb_info,
+                                    SourceLine line) {
+  if (cb_info == nullptr || cb_info->correlationData == nullptr) {
+    return;
+  }
+  *cb_info->correlationData = reinterpret_cast<uint64_t>(
+      new SourceLine(std::move(line)));
+}
+
+static SourceLine take_stashed_line(const CUpti_CallbackData *cb_info) {
+  if (cb_info == nullptr || cb_info->correlationData == nullptr ||
+      *cb_info->correlationData == 0) {
+    return current_python_line();
+  }
+  SourceLine *stored =
+      reinterpret_cast<SourceLine *>(*cb_info->correlationData);
+  SourceLine line = *stored;
+  delete stored;
+  *cb_info->correlationData = 0;
+  return line;
 }
 
 static bool is_kernel_launch_callback(const char *function_name) {
@@ -265,18 +388,34 @@ static void CUPTIAPI api_callback(void * /*userdata*/,
   if (!g_profiling.load(std::memory_order_relaxed)) {
     return;
   }
-  if (cb_info == nullptr || cb_info->callbackSite != CUPTI_API_ENTER) {
+  if (cb_info == nullptr) {
+    return;
+  }
+  if (domain != CUPTI_CB_DOMAIN_RUNTIME_API &&
+      domain != CUPTI_CB_DOMAIN_DRIVER_API) {
     return;
   }
 
   const char *name = cb_info->functionName;
-  if (domain == CUPTI_CB_DOMAIN_RUNTIME_API ||
-      domain == CUPTI_CB_DOMAIN_DRIVER_API) {
-    if (is_kernel_launch_callback(name)) {
-      store_launch_attribution(cb_info->correlationId);
-    } else if (is_device_sync_callback(name)) {
-      record_sync_event();
-    }
+  const bool is_launch = is_kernel_launch_callback(name);
+  const bool is_sync = is_device_sync_callback(name);
+  if (!is_launch && !is_sync) {
+    return;
+  }
+
+  if (cb_info->callbackSite == CUPTI_API_ENTER) {
+    stash_line_for_callback(cb_info, current_python_line());
+    return;
+  }
+  if (cb_info->callbackSite != CUPTI_API_EXIT) {
+    return;
+  }
+
+  SourceLine line = take_stashed_line(cb_info);
+  if (is_launch) {
+    store_launch_attribution(cb_info->correlationId, std::move(line));
+  } else {
+    record_sync_event(std::move(line));
   }
 }
 
