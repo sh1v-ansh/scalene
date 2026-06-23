@@ -62,6 +62,95 @@ std::vector<uint8_t> g_counter_data_image;
 std::vector<uint8_t> g_counter_availability_image;
 std::vector<const char *> g_metric_names;
 std::vector<std::string> g_metric_storage;
+// CUPTI metric name may differ by chip; Python always sees canonical keys below.
+std::vector<std::string> g_metric_canonical;
+
+struct MetricSlot {
+  const char *canonical;
+  const char *const *candidates;
+  bool all_candidates;  // true: add every candidate that fits (e.g. dram read+write)
+};
+
+// PM hardware exposes limited counter slots; prioritize BW/F display metrics first.
+const char *kDramBwCandidates[] = {
+    "dram__throughput.avg.pct_of_peak_sustained_active",
+    "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+    nullptr,
+};
+const char *kSmThroughputCandidates[] = {
+    "sm__throughput.avg.pct_of_peak_sustained_active",
+    "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+    nullptr,
+};
+const char *kDramBytesCandidates[] = {
+    "dram__bytes.sum",
+    "dram__bytes_read.sum",
+    "dram__bytes_write.sum",
+    nullptr,
+};
+const char *kFfmaCandidates[] = {
+    "smsp__sass_thread_inst_executed_op_ffma_pred_on.sum",
+    "smsp__sass_thread_inst_executed_op_fp32_pred_on.sum",
+    nullptr,
+};
+const char *kTensorCoreCandidates[] = {
+    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
+    "sm__pipe_tc_cycles_active.avg.pct_of_peak_sustained_active",
+    nullptr,
+};
+const char *kOccupancyCandidates[] = {
+    "sm__warps_active.avg.pct_of_peak_sustained_active",
+    nullptr,
+};
+const char *kSyncStallCandidates[] = {
+    "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio",
+    nullptr,
+};
+
+const MetricSlot kMetricSlots[] = {
+    {"dram__throughput.avg.pct_of_peak_sustained_active", kDramBwCandidates,
+     false},
+    {"sm__throughput.avg.pct_of_peak_sustained_active", kSmThroughputCandidates,
+     false},
+    {"dram__bytes.sum", kDramBytesCandidates, true},
+    {"smsp__sass_thread_inst_executed_op_ffma_pred_on.sum", kFfmaCandidates,
+     false},
+    {"sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
+     kTensorCoreCandidates, false},
+    {"sm__warps_active.avg.pct_of_peak_sustained_active", kOccupancyCandidates,
+     false},
+    {"smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio",
+     kSyncStallCandidates, false},
+};
+
+bool cupti_ok(CUptiResult result) { return result == CUPTI_SUCCESS; }
+
+bool try_add_metric(CUpti_Profiler_Host_Object *host, const char *metric) {
+  CUpti_Profiler_Host_ConfigAddMetrics_Params add = {
+      CUpti_Profiler_Host_ConfigAddMetrics_Params_STRUCT_SIZE};
+  add.pHostObject = host;
+  add.ppMetricNames = &metric;
+  add.numMetrics = 1;
+  return cupti_ok(cuptiProfilerHostConfigAddMetrics(&add));
+}
+
+bool add_metric_slot(CUpti_Profiler_Host_Object *host, const MetricSlot &slot) {
+  bool any = false;
+  for (const char *const *candidate = slot.candidates; *candidate != nullptr;
+       ++candidate) {
+    if (!try_add_metric(host, *candidate)) {
+      continue;
+    }
+    g_metric_storage.emplace_back(*candidate);
+    g_metric_names.push_back(g_metric_storage.back().c_str());
+    g_metric_canonical.emplace_back(slot.canonical);
+    any = true;
+    if (!slot.all_candidates) {
+      return true;
+    }
+  }
+  return any;
+}
 
 std::mutex g_samples_mutex;
 std::vector<SampleMetrics> g_samples;
@@ -69,23 +158,6 @@ size_t g_processed_sample_count = 0;
 // Activity and PM timestamps can use different epochs; calibrate once per session.
 int64_t g_timestamp_offset = 0;
 bool g_offset_calibrated = false;
-
-const char *kRequestedMetrics[] = {
-    "dram__bytes.sum",
-    "smsp__sass_thread_inst_executed_op_fp32_pred_on.sum",
-    "smsp__sass_thread_inst_executed_op_ffma_pred_on.sum",
-    "sm__cycles_active.sum",
-    "sm__warps_active.avg.pct_of_peak_sustained_active",
-    "lts__t_sector_hit_rate.pct",
-    "dram__throughput.avg.pct_of_peak_sustained_active",
-    "sm__throughput.avg.pct_of_peak_sustained_active",
-    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
-    "sm__pipe_tc_cycles_active.avg.pct_of_peak_sustained_active",
-    "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio",
-    "smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio",
-};
-
-bool cupti_ok(CUptiResult result) { return result == CUPTI_SUCCESS; }
 
 bool ensure_cuda_ready(int device_index) {
   if (cudaSetDevice(device_index) != cudaSuccess) {
@@ -137,16 +209,9 @@ bool create_config_image() {
 
   g_metric_names.clear();
   g_metric_storage.clear();
-  for (const char *metric : kRequestedMetrics) {
-    CUpti_Profiler_Host_ConfigAddMetrics_Params add = {
-        CUpti_Profiler_Host_ConfigAddMetrics_Params_STRUCT_SIZE};
-    add.pHostObject = host;
-    add.ppMetricNames = &metric;
-    add.numMetrics = 1;
-    if (cupti_ok(cuptiProfilerHostConfigAddMetrics(&add))) {
-      g_metric_storage.emplace_back(metric);
-      g_metric_names.push_back(g_metric_storage.back().c_str());
-    }
+  g_metric_canonical.clear();
+  for (const MetricSlot &slot : kMetricSlots) {
+    add_metric_slot(host, slot);
   }
   if (g_metric_names.empty()) {
     CUpti_Profiler_Host_Deinitialize_Params deinit = {
@@ -277,7 +342,7 @@ void evaluate_decoded_samples() {
     sample.start_ns = sample_info.startTimestamp;
     sample.end_ns = sample_info.endTimestamp;
     for (size_t i = 0; i < g_metric_names.size(); ++i) {
-      sample.values[g_metric_names[i]] = metric_values[i];
+      sample.values[g_metric_canonical[i]] += metric_values[i];
     }
     fresh.push_back(std::move(sample));
   }
@@ -315,6 +380,7 @@ void shutdown_locked() {
   g_counter_availability_image.clear();
   g_metric_names.clear();
   g_metric_storage.clear();
+  g_metric_canonical.clear();
   g_chip_name.clear();
   g_active.store(false);
   g_timestamp_offset = 0;

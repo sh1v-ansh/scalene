@@ -1813,6 +1813,10 @@ class Scalene:
             Scalene.__output.gpu = Scalene.__accelerator.has_gpu()
             Scalene.__json.gpu = Scalene.__output.gpu
             Scalene.__json.gpu_device = Scalene.__accelerator.gpu_device()
+            if hasattr(Scalene.__accelerator, "peak_dram_bandwidth_gbps"):
+                Scalene.__json.peak_dram_gbps = (
+                    Scalene.__accelerator.peak_dram_bandwidth_gbps()
+                )
 
         else:
             Scalene.__accelerator = None

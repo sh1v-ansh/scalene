@@ -580,6 +580,35 @@ class GPUStatistics:
             return 0.0
         return self.gpu_counter_samples[filename][lineno].get(metric, 0.0) / count
 
+    def total_counter(self, filename: Any, lineno: Any, metric: str) -> float:
+        """Return the accumulated (summed) value for one PM counter on a line."""
+        return self.gpu_counter_samples[filename][lineno].get(metric, 0.0)
+
+    def effective_dram_bw_pct(
+        self, filename: Any, lineno: Any, peak_gbps: float
+    ) -> float:
+        """DRAM bandwidth % from PM throughput counter, or bytes/kernel-time fallback."""
+        pct = self.average_counter(filename, lineno, GPU_COUNTER_DRAM_BW_PCT)
+        if pct >= 1.0:
+            return pct
+        bytes_moved = self.total_counter(filename, lineno, GPU_COUNTER_DRAM_BYTES)
+        kernel_sec = self.gpu_kernel_time[filename][lineno]
+        if bytes_moved <= 0.0 or kernel_sec <= 0.0 or peak_gbps <= 0.0:
+            return pct
+        achieved_gbps = (bytes_moved / 1e9) / kernel_sec
+        return min(100.0, 100.0 * achieved_gbps / peak_gbps)
+
+    def effective_flops_pct(self, filename: Any, lineno: Any) -> float:
+        """SM/compute throughput % from PM counter, with tensor-core fallback."""
+        pct = self.average_counter(filename, lineno, GPU_COUNTER_FLOPS_PCT)
+        if pct >= 1.0:
+            return pct
+        for alt in (GPU_COUNTER_TENSOR_CORE_PCT, GPU_COUNTER_TENSOR_CORE_PCT_ALT):
+            alt_pct = self.average_counter(filename, lineno, alt)
+            if alt_pct >= 1.0:
+                return alt_pct
+        return pct
+
     def classify_bottleneck(self, filename: Any, lineno: Any) -> str:
         """Classify the dominant GPU bottleneck at a source line."""
         from scalene.scalene_gpu_bottleneck import classify_gpu_bottleneck
@@ -607,7 +636,10 @@ class GPUStatistics:
             return 0.0
         fp32_ops = counters.get(GPU_COUNTER_FP32_OPS, 0.0)
         ffma_ops = counters.get(GPU_COUNTER_FFMA_OPS, 0.0)
-        return (fp32_ops + 2.0 * ffma_ops) / bytes_moved
+        flop_count = fp32_ops + 2.0 * ffma_ops
+        if flop_count <= 0.0:
+            return 0.0
+        return flop_count / bytes_moved
 
     def record_kernel(
         self,

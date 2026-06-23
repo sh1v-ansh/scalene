@@ -133,6 +133,30 @@ class ScaleneNVIDIAGPU(ScaleneAccelerator):
                     total_used_GPU_memory += info.used / 1048576.0
         return total_used_GPU_memory
 
+    def peak_dram_bandwidth_gbps(self) -> float:
+        """Estimate peak device DRAM bandwidth (GB/s) for derived BW % fallback."""
+        if not self.has_gpu():
+            return 0.0
+        total = 0.0
+        with contextlib.suppress(Exception):
+            import torch
+
+            for i in range(self.__ngpus):
+                props = torch.cuda.get_device_properties(i)
+                mem_clock_mhz = pynvml.nvmlDeviceGetMaxClockInfo(
+                    self.__handle[i], pynvml.NVML_CLOCK_MEM
+                )
+                # DDR: 2 transfers per clock; bus width in bits.
+                total += (
+                    2.0
+                    * mem_clock_mhz
+                    * 1e6
+                    * float(props.memory_bus_width)
+                    / 8.0
+                    / 1e9
+                )
+        return total / self.__ngpus if self.__ngpus else 0.0
+
     def get_num_cores(self) -> int:
         return self.__ngpus
 

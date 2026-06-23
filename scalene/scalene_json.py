@@ -485,6 +485,10 @@ class ScaleneJSON:
         # O(unique-IPs) total work and O(unique-IPs * flushes).
         self._ip_resolve_cache: Dict[int, _ResolvedNativeFrame] = {}
 
+        # Peak DRAM bandwidth (GB/s) for derived CUPTI BW % when PM pct counters
+        # are unavailable on this GPU generation.
+        self.peak_dram_gbps: float = 0.0
+
     def compress_samples(self, samples: List[Any], max_footprint: float) -> Any:
         if len(samples) <= self.max_sparkline_samples:
             return samples
@@ -658,12 +662,10 @@ class ScaleneJSON:
             n_gpu_arithmetic_intensity = stats.gpu_stats.arithmetic_intensity(
                 fname, line_no
             )
-            n_gpu_dram_bw_pct = stats.gpu_stats.average_counter(
-                fname, line_no, GPU_COUNTER_DRAM_BW_PCT
+            n_gpu_dram_bw_pct = stats.gpu_stats.effective_dram_bw_pct(
+                fname, line_no, self.peak_dram_gbps
             )
-            n_gpu_flops_pct = stats.gpu_stats.average_counter(
-                fname, line_no, GPU_COUNTER_FLOPS_PCT
-            )
+            n_gpu_flops_pct = stats.gpu_stats.effective_flops_pct(fname, line_no)
             gpu_bottleneck = stats.gpu_stats.classify_bottleneck(fname, line_no)
 
         n_copy_b = stats.memory_stats.memcpy_samples[fname][line_no]

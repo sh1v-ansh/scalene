@@ -38,7 +38,7 @@ def main() -> None:
     print(f"kernels with PM counters: {len(with_counters)}")
     if with_counters:
         sample = with_counters[0][4]
-        print(f"sample counter keys: {len(sample)}")
+        print(f"sample counter keys ({len(sample)}):")
         for key in sorted(sample):
             print(f"  {key}: {sample[key]:.4g}")
     else:
