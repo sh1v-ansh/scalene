@@ -268,37 +268,97 @@ bool try_build_config(CUpti_Profiler_Host_Object *host) {
   return finalize_config_image(host);
 }
 
+bool build_config_image_with(bool (*populate)(CUpti_Profiler_Host_Object *, size_t),
+                             size_t arg) {
+  CUpti_Profiler_Host_Initialize_Params host_init = {
+      CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
+  host_init.profilerType = CUPTI_PROFILER_TYPE_PM_SAMPLING;
+  host_init.pChipName = g_chip_name.c_str();
+  host_init.pCounterAvailabilityImage =
+      g_counter_availability_image.empty()
+          ? nullptr
+          : g_counter_availability_image.data();
+  if (!cupti_ok(cuptiProfilerHostInitialize(&host_init))) {
+    return false;
+  }
+  CUpti_Profiler_Host_Object *host = host_init.pHostObject;
+  const bool ok = populate(host, arg) && try_build_config(host);
+  deinit_host_object(host);
+  return ok;
+}
+
 bool create_config_image() {
   const size_t max_slots = sizeof(kMetricSlots) / sizeof(kMetricSlots[0]);
-
-  auto attempt = [](bool (*populate)(CUpti_Profiler_Host_Object *, size_t),
-                    size_t arg) -> bool {
-    CUpti_Profiler_Host_Initialize_Params host_init = {
-        CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
-    host_init.profilerType = CUPTI_PROFILER_TYPE_PM_SAMPLING;
-    host_init.pChipName = g_chip_name.c_str();
-    host_init.pCounterAvailabilityImage =
-        g_counter_availability_image.empty()
-            ? nullptr
-            : g_counter_availability_image.data();
-    if (!cupti_ok(cuptiProfilerHostInitialize(&host_init))) {
-      return false;
-    }
-    CUpti_Profiler_Host_Object *host = host_init.pHostObject;
-    const bool ok = populate(host, arg) && try_build_config(host);
-    deinit_host_object(host);
-    return ok;
-  };
-
-  // Try all slots together first (each slot adds at most one metric).
-  for (size_t num_slots = max_slots; num_slots >= 1; --num_slots) {
-    if (attempt(populate_metrics, num_slots)) {
+  // Single-metric configs first: multi-metric images can pass GetConfigImage but
+  // fail SetConfig with NOT_SUPPORTED (multi-pass scheduling on AD104).
+  for (size_t slot_index = 0; slot_index < max_slots; ++slot_index) {
+    if (build_config_image_with(populate_single_slot, slot_index)) {
       return true;
     }
   }
-  // Prefix peeling can miss a lone slot (e.g. dram bytes is slot 3); try each alone.
-  for (size_t slot_index = 0; slot_index < max_slots; ++slot_index) {
-    if (attempt(populate_single_slot, slot_index)) {
+  for (size_t num_slots = max_slots; num_slots >= 2; --num_slots) {
+    if (build_config_image_with(populate_metrics, num_slots)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void reset_pm_for_config_retry() {
+  if (g_pm_sampler != nullptr) {
+    CUpti_PmSampling_Disable_Params disable = {
+        CUpti_PmSampling_Disable_Params_STRUCT_SIZE};
+    disable.pPmSamplingObject = g_pm_sampler;
+    cuptiPmSamplingDisable(&disable);
+    g_pm_sampler = nullptr;
+  }
+  if (g_host_object != nullptr) {
+    CUpti_Profiler_Host_Deinitialize_Params deinit = {
+        CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
+    deinit.pHostObject = g_host_object;
+    cuptiProfilerHostDeinitialize(&deinit);
+    g_host_object = nullptr;
+  }
+  g_config_image.clear();
+  g_counter_data_image.clear();
+}
+
+bool try_set_pm_config(int device_index) {
+  struct ConfigTry {
+    CUpti_PmSampling_TriggerMode trigger;
+    uint64_t interval;
+    CUpti_PmSampling_HardwareBuffer_AppendMode append;
+  };
+  const ConfigTry tries[] = {
+      {CUPTI_PM_SAMPLING_TRIGGER_MODE_GPU_TIME_INTERVAL,
+       kSamplingIntervalGpuTimeNs,
+       CUPTI_PM_SAMPLING_HARDWARE_BUFFER_APPEND_MODE_KEEP_LATEST},
+      {CUPTI_PM_SAMPLING_TRIGGER_MODE_GPU_TIME_INTERVAL,
+       kSamplingIntervalGpuTimeNs,
+       CUPTI_PM_SAMPLING_HARDWARE_BUFFER_APPEND_MODE_KEEP_OLDEST},
+      {CUPTI_PM_SAMPLING_TRIGGER_MODE_GPU_SYSCLK_INTERVAL,
+       kSamplingIntervalSysclkCycles,
+       CUPTI_PM_SAMPLING_HARDWARE_BUFFER_APPEND_MODE_KEEP_OLDEST},
+      {CUPTI_PM_SAMPLING_TRIGGER_MODE_GPU_SYSCLK_INTERVAL,
+       kSamplingIntervalSysclkCycles,
+       CUPTI_PM_SAMPLING_HARDWARE_BUFFER_APPEND_MODE_KEEP_LATEST},
+  };
+
+  for (const ConfigTry &attempt : tries) {
+    if (attempt.trigger == CUPTI_PM_SAMPLING_TRIGGER_MODE_GPU_TIME_INTERVAL &&
+        !supports_gpu_time_trigger(device_index)) {
+      continue;
+    }
+    CUpti_PmSampling_SetConfig_Params config = {
+        CUpti_PmSampling_SetConfig_Params_STRUCT_SIZE};
+    config.pPmSamplingObject = g_pm_sampler;
+    config.pConfig = g_config_image.data();
+    config.configSize = g_config_image.size();
+    config.hardwareBufferSize = kHardwareBufferSize;
+    config.triggerMode = attempt.trigger;
+    config.samplingInterval = attempt.interval;
+    config.hwBufferAppendMode = attempt.append;
+    if (cupti_ok(cuptiPmSamplingSetConfig(&config))) {
       return true;
     }
   }
@@ -490,68 +550,68 @@ bool start(int device_index) {
     g_pm_start_failed.store(true);
     return false;
   }
-  if (!create_config_image()) {
-    report_pm_start_failure("metric config", CUPTI_SUCCESS);
-    shutdown_locked();
-    g_pm_start_failed.store(true);
-    return false;
-  }
-  if (!init_host_object()) {
-    report_pm_start_failure("profiler host init", CUPTI_SUCCESS);
-    shutdown_locked();
-    g_pm_start_failed.store(true);
-    return false;
-  }
 
-  CUpti_PmSampling_Enable_Params enable = {
-      CUpti_PmSampling_Enable_Params_STRUCT_SIZE};
-  enable.deviceIndex = device_index;
-  const CUptiResult enable_result = cuptiPmSamplingEnable(&enable);
-  if (!cupti_ok(enable_result)) {
-    report_pm_start_failure("cuptiPmSamplingEnable", enable_result);
-    shutdown_locked();
-    g_pm_start_failed.store(true);
-    return false;
-  }
-  g_pm_sampler = enable.pPmSamplingObject;
+  const size_t max_slots = sizeof(kMetricSlots) / sizeof(kMetricSlots[0]);
+  auto try_start_with_config =
+      [&](bool (*populate)(CUpti_Profiler_Host_Object *, size_t),
+          size_t arg) -> bool {
+        if (!build_config_image_with(populate, arg)) {
+          return false;
+        }
+        if (!init_host_object()) {
+          reset_pm_for_config_retry();
+          return false;
+        }
 
-  CUpti_PmSampling_SetConfig_Params config = {
-      CUpti_PmSampling_SetConfig_Params_STRUCT_SIZE};
-  config.pPmSamplingObject = g_pm_sampler;
-  config.pConfig = g_config_image.data();
-  config.configSize = g_config_image.size();
-  config.hardwareBufferSize = kHardwareBufferSize;
-  if (supports_gpu_time_trigger(device_index)) {
-    config.triggerMode = CUPTI_PM_SAMPLING_TRIGGER_MODE_GPU_TIME_INTERVAL;
-    config.samplingInterval = kSamplingIntervalGpuTimeNs;
-    config.hwBufferAppendMode =
-        CUPTI_PM_SAMPLING_HARDWARE_BUFFER_APPEND_MODE_KEEP_LATEST;
-  } else {
-    config.triggerMode = CUPTI_PM_SAMPLING_TRIGGER_MODE_GPU_SYSCLK_INTERVAL;
-    config.samplingInterval = kSamplingIntervalSysclkCycles;
-    config.hwBufferAppendMode =
-        CUPTI_PM_SAMPLING_HARDWARE_BUFFER_APPEND_MODE_KEEP_OLDEST;
-  }
-  const CUptiResult config_result = cuptiPmSamplingSetConfig(&config);
-  if (!cupti_ok(config_result)) {
-    report_pm_start_failure("cuptiPmSamplingSetConfig", config_result);
-    shutdown_locked();
-    g_pm_start_failed.store(true);
-    return false;
-  }
-  if (!init_counter_data_image()) {
-    report_pm_start_failure("counter data image", CUPTI_SUCCESS);
-    shutdown_locked();
-    g_pm_start_failed.store(true);
-    return false;
-  }
+        CUpti_PmSampling_Enable_Params enable = {
+            CUpti_PmSampling_Enable_Params_STRUCT_SIZE};
+        enable.deviceIndex = device_index;
+        const CUptiResult enable_result = cuptiPmSamplingEnable(&enable);
+        if (!cupti_ok(enable_result)) {
+          report_pm_start_failure("cuptiPmSamplingEnable", enable_result);
+          reset_pm_for_config_retry();
+          return false;
+        }
+        g_pm_sampler = enable.pPmSamplingObject;
 
-  CUpti_PmSampling_Start_Params start_params = {
-      CUpti_PmSampling_Start_Params_STRUCT_SIZE};
-  start_params.pPmSamplingObject = g_pm_sampler;
-  const CUptiResult start_result = cuptiPmSamplingStart(&start_params);
-  if (!cupti_ok(start_result)) {
-    report_pm_start_failure("cuptiPmSamplingStart", start_result);
+        if (!try_set_pm_config(device_index)) {
+          reset_pm_for_config_retry();
+          return false;
+        }
+        if (!init_counter_data_image()) {
+          reset_pm_for_config_retry();
+          return false;
+        }
+
+        CUpti_PmSampling_Start_Params start_params = {
+            CUpti_PmSampling_Start_Params_STRUCT_SIZE};
+        start_params.pPmSamplingObject = g_pm_sampler;
+        const CUptiResult start_result = cuptiPmSamplingStart(&start_params);
+        if (!cupti_ok(start_result)) {
+          report_pm_start_failure("cuptiPmSamplingStart", start_result);
+          reset_pm_for_config_retry();
+          return false;
+        }
+        return true;
+      };
+
+  bool started = false;
+  for (size_t slot_index = 0; slot_index < max_slots; ++slot_index) {
+    if (try_start_with_config(populate_single_slot, slot_index)) {
+      started = true;
+      break;
+    }
+  }
+  if (!started) {
+    for (size_t num_slots = max_slots; num_slots >= 2; --num_slots) {
+      if (try_start_with_config(populate_metrics, num_slots)) {
+        started = true;
+        break;
+      }
+    }
+  }
+  if (!started) {
+    report_pm_start_failure("cuptiPmSamplingSetConfig", CUPTI_ERROR_NOT_SUPPORTED);
     shutdown_locked();
     g_pm_start_failed.store(true);
     return false;
