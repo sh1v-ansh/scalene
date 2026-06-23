@@ -21,12 +21,46 @@ it gathers through NVML (the standard NVIDIA management library).
 from __future__ import annotations
 
 import contextlib
+import os
+import sys
+from pathlib import Path
 from typing import List, Tuple
 
 # The minimum GPU compute capability that supports CUPTI PM Sampling. 7.0 is
 # the Volta generation; anything older (e.g. the Pascal-based 10-series at 6.x)
 # cannot collect the performance counters and is treated as unsupported.
 _MIN_COMPUTE_CAPABILITY: Tuple[int, int] = (7, 0)
+
+
+def _ensure_cuda_dll_paths() -> None:
+    """Add CUDA/CUPTI directories to the DLL search path on Windows."""
+    if sys.platform != "win32":
+        return
+
+    candidates: List[Path] = []
+    for var in ("CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"):
+        if os.environ.get(var):
+            candidates.append(Path(os.environ[var]))
+    default = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+    if default.is_dir():
+        for child in sorted(default.iterdir(), reverse=True):
+            if child.is_dir():
+                candidates.append(child)
+
+    seen: set[str] = set()
+    for root in candidates:
+        for sub in ("bin", Path("extras") / "CUPTI" / "lib64"):
+            directory = root / sub
+            key = str(directory)
+            if not directory.is_dir() or key in seen:
+                continue
+            seen.add(key)
+            try:
+                os.add_dll_directory(str(directory))
+            except (AttributeError, OSError):
+                os.environ["PATH"] = str(directory) + os.pathsep + os.environ.get(
+                    "PATH", ""
+                )
 
 
 class ScaleneCUPTI:
@@ -47,6 +81,7 @@ class ScaleneCUPTI:
         # when Scalene was built, so a failed import just means CUPTI profiling
         # is not available on this install.
         try:
+            _ensure_cuda_dll_paths()
             from scalene import scalene_cupti_backend as backend
         except ImportError:
             return

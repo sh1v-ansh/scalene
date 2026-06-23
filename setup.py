@@ -573,7 +573,8 @@ def find_cuda():
             "include_dirs": [path.join(root, "include"), cupti_inc],
             "library_dirs": library_dirs,
             # cudart is required for CUPTI activity/callback registration.
-            "libraries": ["cupti", "cudart"],
+            # nvperf_* provides the Host Profiling API used by PM Sampling.
+            "libraries": ["cupti", "cudart", "nvperf_host", "nvperf_target"],
         }
     return None
 
@@ -592,7 +593,10 @@ def cupti_extension():
     print(f"CUDA/CUPTI found at {cuda['root']}; building the CUPTI GPU backend.")
     return Extension(
         "scalene.scalene_cupti_backend",
-        sources=["scalene/scalene_cupti_backend.cpp"],
+        sources=[
+            "scalene/scalene_cupti_backend.cpp",
+            "scalene/scalene_cupti_pm_sampling.cpp",
+        ],
         include_dirs=[".", "src", "src/include"] + cuda["include_dirs"],
         library_dirs=cuda["library_dirs"],
         libraries=cuda["libraries"],

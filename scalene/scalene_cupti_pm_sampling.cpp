@@ -1,0 +1,389 @@
+// CUPTI PM Sampling: periodic hardware counter collection and evaluation.
+//
+// PM Sampling is device-wide and time-sliced, so counter values attributed to a
+// specific kernel are approximate when multiple kernels overlap a sampling
+// window. We match each kernel's Activity start/end timestamps against PM sample
+// windows and scale each sample's contribution by the fraction of overlap.
+
+#include "scalene_cupti_pm_sampling.hpp"
+
+#include <cupti.h>
+#include <cupti_pmsampling.h>
+#include <cupti_profiler_host.h>
+#include <cupti_profiler_target.h>
+#include <cupti_target.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace scalene_cupti_pm {
+namespace {
+
+constexpr uint64_t kSamplingIntervalNs = 3'000'000;  // 3 ms base interval
+constexpr uint64_t kHardwareBufferSize = 32 * 1024 * 1024;
+constexpr uint32_t kMaxPmSamples = 4096;
+
+struct SampleMetrics {
+  uint64_t start_ns;
+  uint64_t end_ns;
+  std::unordered_map<std::string, double> values;
+};
+
+std::atomic<bool> g_active{false};
+
+CUpti_PmSampling_Object *g_pm_sampler = nullptr;
+CUpti_Profiler_Host_Object *g_host_object = nullptr;
+
+std::string g_chip_name;
+std::vector<uint8_t> g_config_image;
+std::vector<uint8_t> g_counter_data_image;
+std::vector<uint8_t> g_counter_availability_image;
+std::vector<const char *> g_metric_names;
+std::vector<std::string> g_metric_storage;
+
+std::mutex g_samples_mutex;
+std::vector<SampleMetrics> g_samples;
+size_t g_processed_sample_count = 0;
+
+const char *kRequestedMetrics[] = {
+    "dram__bytes.sum",
+    "smsp__sass_thread_inst_executed_op_fp32_pred_on.sum",
+    "sm__cycles_active.sum",
+    "sm__warps_active.avg.pct_of_peak_sustained_active",
+    "lts__t_sector_hit_rate.pct",
+    "dram__throughput.avg.pct_of_peak_sustained_active",
+    "sm__throughput.avg.pct_of_peak_sustained_active",
+    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
+    "sm__pipe_tc_cycles_active.avg.pct_of_peak_sustained_active",
+    "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio",
+    "smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio",
+};
+
+bool cupti_ok(CUptiResult result) { return result == CUPTI_SUCCESS; }
+
+bool load_counter_availability(int device_index) {
+  CUpti_PmSampling_GetCounterAvailability_Params params = {
+      CUpti_PmSampling_GetCounterAvailability_Params_STRUCT_SIZE};
+  params.deviceIndex = device_index;
+  if (!cupti_ok(cuptiPmSamplingGetCounterAvailability(&params))) {
+    return false;
+  }
+  g_counter_availability_image.resize(params.counterAvailabilityImageSize);
+  params.pCounterAvailabilityImage = g_counter_availability_image.data();
+  return cupti_ok(cuptiPmSamplingGetCounterAvailability(&params));
+}
+
+bool create_config_image() {
+  CUpti_Profiler_Host_Initialize_Params host_init = {
+      CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
+  host_init.profilerType = CUPTI_PROFILER_TYPE_PM_SAMPLING;
+  host_init.pChipName = g_chip_name.c_str();
+  host_init.pCounterAvailabilityImage =
+      g_counter_availability_image.empty()
+          ? nullptr
+          : g_counter_availability_image.data();
+  if (!cupti_ok(cuptiProfilerHostInitialize(&host_init))) {
+    return false;
+  }
+  CUpti_Profiler_Host_Object *host = host_init.pHostObject;
+
+  g_metric_names.clear();
+  g_metric_storage.clear();
+  for (const char *metric : kRequestedMetrics) {
+    CUpti_Profiler_Host_ConfigAddMetrics_Params add = {
+        CUpti_Profiler_Host_ConfigAddMetrics_Params_STRUCT_SIZE};
+    add.pHostObject = host;
+    add.ppMetricNames = &metric;
+    add.numMetrics = 1;
+    if (cupti_ok(cuptiProfilerHostConfigAddMetrics(&add))) {
+      g_metric_storage.emplace_back(metric);
+      g_metric_names.push_back(g_metric_storage.back().c_str());
+    }
+  }
+  if (g_metric_names.empty()) {
+    CUpti_Profiler_Host_Deinitialize_Params deinit = {
+        CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
+    deinit.pHostObject = host;
+    cuptiProfilerHostDeinitialize(&deinit);
+    return false;
+  }
+
+  CUpti_Profiler_Host_GetConfigImageSize_Params size_params = {
+      CUpti_Profiler_Host_GetConfigImageSize_Params_STRUCT_SIZE};
+  size_params.pHostObject = host;
+  if (!cupti_ok(cuptiProfilerHostGetConfigImageSize(&size_params))) {
+    return false;
+  }
+  g_config_image.resize(size_params.configImageSize);
+
+  CUpti_Profiler_Host_GetConfigImage_Params image_params = {
+      CUpti_Profiler_Host_GetConfigImage_Params_STRUCT_SIZE};
+  image_params.pHostObject = host;
+  image_params.pConfigImage = g_config_image.data();
+  image_params.configImageSize = g_config_image.size();
+  if (!cupti_ok(cuptiProfilerHostGetConfigImage(&image_params))) {
+    return false;
+  }
+
+  CUpti_Profiler_Host_Deinitialize_Params deinit = {
+      CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
+  deinit.pHostObject = host;
+  cuptiProfilerHostDeinitialize(&deinit);
+  return true;
+}
+
+bool init_host_object() {
+  CUpti_Profiler_Host_Initialize_Params host_init = {
+      CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
+  host_init.profilerType = CUPTI_PROFILER_TYPE_PM_SAMPLING;
+  host_init.pChipName = g_chip_name.c_str();
+  host_init.pCounterAvailabilityImage =
+      g_counter_availability_image.empty()
+          ? nullptr
+          : g_counter_availability_image.data();
+  if (!cupti_ok(cuptiProfilerHostInitialize(&host_init))) {
+    return false;
+  }
+  g_host_object = host_init.pHostObject;
+  return true;
+}
+
+bool init_counter_data_image() {
+  CUpti_PmSampling_GetCounterDataSize_Params size_params = {
+      CUpti_PmSampling_GetCounterDataSize_Params_STRUCT_SIZE};
+  size_params.pPmSamplingObject = g_pm_sampler;
+  size_params.pMetricNames = g_metric_names.data();
+  size_params.numMetrics = g_metric_names.size();
+  size_params.maxSamples = kMaxPmSamples;
+  if (!cupti_ok(cuptiPmSamplingGetCounterDataSize(&size_params))) {
+    return false;
+  }
+  g_counter_data_image.resize(size_params.counterDataSize);
+
+  CUpti_PmSampling_CounterDataImage_Initialize_Params init_params = {
+      CUpti_PmSampling_CounterDataImage_Initialize_Params_STRUCT_SIZE};
+  init_params.pPmSamplingObject = g_pm_sampler;
+  init_params.counterDataSize = g_counter_data_image.size();
+  init_params.pCounterData = g_counter_data_image.data();
+  return cupti_ok(cuptiPmSamplingCounterDataImageInitialize(&init_params));
+}
+
+void evaluate_decoded_samples() {
+  if (g_host_object == nullptr || g_pm_sampler == nullptr ||
+      g_counter_data_image.empty() || g_metric_names.empty()) {
+    return;
+  }
+
+  CUpti_PmSampling_GetCounterDataInfo_Params info = {
+      CUpti_PmSampling_GetCounterDataInfo_Params_STRUCT_SIZE};
+  info.pCounterDataImage = g_counter_data_image.data();
+  info.counterDataImageSize = g_counter_data_image.size();
+  if (!cupti_ok(cuptiPmSamplingGetCounterDataInfo(&info))) {
+    return;
+  }
+
+  std::vector<SampleMetrics> fresh;
+  fresh.reserve(info.numCompletedSamples - g_processed_sample_count);
+
+  std::vector<double> metric_values(g_metric_names.size());
+  for (size_t sample_index = g_processed_sample_count;
+       sample_index < info.numCompletedSamples; ++sample_index) {
+    CUpti_PmSampling_CounterData_GetSampleInfo_Params sample_info = {
+        CUpti_PmSampling_CounterData_GetSampleInfo_Params_STRUCT_SIZE};
+    sample_info.pPmSamplingObject = g_pm_sampler;
+    sample_info.pCounterDataImage = g_counter_data_image.data();
+    sample_info.counterDataImageSize = g_counter_data_image.size();
+    sample_info.sampleIndex = sample_index;
+    if (!cupti_ok(cuptiPmSamplingCounterDataGetSampleInfo(&sample_info))) {
+      continue;
+    }
+
+    CUpti_Profiler_Host_EvaluateToGpuValues_Params eval_params = {
+        CUpti_Profiler_Host_EvaluateToGpuValues_Params_STRUCT_SIZE};
+    eval_params.pHostObject = g_host_object;
+    eval_params.pCounterDataImage = g_counter_data_image.data();
+    eval_params.counterDataImageSize = g_counter_data_image.size();
+    eval_params.ppMetricNames = g_metric_names.data();
+    eval_params.numMetrics = g_metric_names.size();
+    eval_params.rangeIndex = sample_index;
+    eval_params.pMetricValues = metric_values.data();
+    if (!cupti_ok(cuptiProfilerHostEvaluateToGpuValues(&eval_params))) {
+      continue;
+    }
+
+    SampleMetrics sample;
+    sample.start_ns = sample_info.startTimestamp;
+    sample.end_ns = sample_info.endTimestamp;
+    for (size_t i = 0; i < g_metric_names.size(); ++i) {
+      sample.values[g_metric_names[i]] = metric_values[i];
+    }
+    fresh.push_back(std::move(sample));
+  }
+
+  if (!fresh.empty()) {
+    std::lock_guard<std::mutex> lock(g_samples_mutex);
+    g_samples.insert(g_samples.end(), fresh.begin(), fresh.end());
+  }
+  g_processed_sample_count = info.numCompletedSamples;
+}
+
+void shutdown_locked() {
+  if (g_pm_sampler != nullptr) {
+    CUpti_PmSampling_Stop_Params stop = {
+        CUpti_PmSampling_Stop_Params_STRUCT_SIZE};
+    stop.pPmSamplingObject = g_pm_sampler;
+    cuptiPmSamplingStop(&stop);
+
+    CUpti_PmSampling_Disable_Params disable = {
+        CUpti_PmSampling_Disable_Params_STRUCT_SIZE};
+    disable.pPmSamplingObject = g_pm_sampler;
+    cuptiPmSamplingDisable(&disable);
+    g_pm_sampler = nullptr;
+  }
+
+  if (g_host_object != nullptr) {
+    CUpti_Profiler_Host_Deinitialize_Params deinit = {
+        CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
+    deinit.pHostObject = g_host_object;
+    cuptiProfilerHostDeinitialize(&deinit);
+    g_host_object = nullptr;
+  }
+
+  CUpti_Profiler_DeInitialize_Params profiler_deinit = {
+      CUpti_Profiler_DeInitialize_Params_STRUCT_SIZE};
+  cuptiProfilerDeInitialize(&profiler_deinit);
+
+  g_config_image.clear();
+  g_counter_data_image.clear();
+  g_counter_availability_image.clear();
+  g_metric_names.clear();
+  g_metric_storage.clear();
+  g_chip_name.clear();
+  g_active.store(false);
+}
+
+}  // namespace
+
+bool start(int device_index) {
+  if (g_active.load()) {
+    return true;
+  }
+
+  CUpti_Profiler_Initialize_Params profiler_init = {
+      CUpti_Profiler_Initialize_Params_STRUCT_SIZE};
+  if (!cupti_ok(cuptiProfilerInitialize(&profiler_init))) {
+    return false;
+  }
+
+  CUpti_Device_GetChipName_Params chip = {CUpti_Device_GetChipName_Params_STRUCT_SIZE};
+  chip.deviceIndex = device_index;
+  if (!cupti_ok(cuptiDeviceGetChipName(&chip))) {
+    CUpti_Profiler_DeInitialize_Params deinit = {
+        CUpti_Profiler_DeInitialize_Params_STRUCT_SIZE};
+    cuptiProfilerDeInitialize(&deinit);
+    return false;
+  }
+  g_chip_name = chip.pChipName;
+
+  if (!load_counter_availability(device_index) || !create_config_image() ||
+      !init_host_object()) {
+    shutdown_locked();
+    return false;
+  }
+
+  CUpti_PmSampling_Enable_Params enable = {
+      CUpti_PmSampling_Enable_Params_STRUCT_SIZE};
+  enable.deviceIndex = device_index;
+  if (!cupti_ok(cuptiPmSamplingEnable(&enable))) {
+    shutdown_locked();
+    return false;
+  }
+  g_pm_sampler = enable.pPmSamplingObject;
+
+  CUpti_PmSampling_SetConfig_Params config = {
+      CUpti_PmSampling_SetConfig_Params_STRUCT_SIZE};
+  config.pPmSamplingObject = g_pm_sampler;
+  config.pConfig = g_config_image.data();
+  config.configSize = g_config_image.size();
+  config.hardwareBufferSize = kHardwareBufferSize;
+  config.samplingInterval = kSamplingIntervalNs;
+  if (!cupti_ok(cuptiPmSamplingSetConfig(&config)) || !init_counter_data_image()) {
+    shutdown_locked();
+    return false;
+  }
+
+  CUpti_PmSampling_Start_Params start_params = {
+      CUpti_PmSampling_Start_Params_STRUCT_SIZE};
+  start_params.pPmSamplingObject = g_pm_sampler;
+  if (!cupti_ok(cuptiPmSamplingStart(&start_params))) {
+    shutdown_locked();
+    return false;
+  }
+
+  g_active.store(true);
+  return true;
+}
+
+void stop() {
+  if (!g_active.load()) {
+    return;
+  }
+  flush();
+  shutdown_locked();
+  std::lock_guard<std::mutex> lock(g_samples_mutex);
+  g_samples.clear();
+  g_processed_sample_count = 0;
+}
+
+void flush() {
+  if (!g_active.load() || g_pm_sampler == nullptr ||
+      g_counter_data_image.empty()) {
+    return;
+  }
+
+  CUpti_PmSampling_DecodeData_Params decode = {
+      CUpti_PmSampling_DecodeData_Params_STRUCT_SIZE};
+  decode.pPmSamplingObject = g_pm_sampler;
+  decode.pCounterDataImage = g_counter_data_image.data();
+  decode.counterDataImageSize = g_counter_data_image.size();
+  if (!cupti_ok(cuptiPmSamplingDecodeData(&decode))) {
+    return;
+  }
+
+  evaluate_decoded_samples();
+}
+
+void counters_for_window(uint64_t start_ns, uint64_t end_ns,
+                         std::unordered_map<std::string, double> &out) {
+  if (start_ns >= end_ns) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(g_samples_mutex);
+  for (const SampleMetrics &sample : g_samples) {
+    if (sample.end_ns <= sample.start_ns) {
+      continue;
+    }
+    const uint64_t overlap_start = std::max(start_ns, sample.start_ns);
+    const uint64_t overlap_end = std::min(end_ns, sample.end_ns);
+    if (overlap_end <= overlap_start) {
+      continue;
+    }
+    const double sample_duration =
+        static_cast<double>(sample.end_ns - sample.start_ns);
+    const double overlap_fraction =
+        static_cast<double>(overlap_end - overlap_start) / sample_duration;
+    for (const auto &entry : sample.values) {
+      out[entry.first] += entry.second * overlap_fraction;
+    }
+  }
+}
+
+bool is_active() { return g_active.load(); }
+
+}  // namespace scalene_cupti_pm

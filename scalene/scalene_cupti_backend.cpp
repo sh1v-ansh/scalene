@@ -7,6 +7,9 @@
 //   2. Activity API — records when each kernel finishes on the GPU, including
 //      the same correlation_id and the kernel runtime. We match the ID back to
 //      the stored line and enqueue a completed record for Python to drain.
+//   3. PM Sampling API — collects hardware counters at periodic intervals.
+//      When a kernel finishes, we match its time window against PM sample
+//      windows and attach scaled counter values to the drain record.
 //
 // Compiled only when CUDA/CUPTI is found at install time (see setup.py).
 
@@ -15,6 +18,8 @@
 #include <cupti.h>
 #include <cupti_activity.h>
 #include <cupti_callbacks.h>
+
+#include "scalene_cupti_pm_sampling.hpp"
 
 #include <frameobject.h>
 
@@ -40,6 +45,7 @@ struct CompletedKernel {
   int lineno;
   int device_id;
   uint64_t duration_ns;
+  std::unordered_map<std::string, double> counters;
 };
 
 std::atomic<bool> g_profiling{false};
@@ -213,6 +219,11 @@ static void handle_kernel_activity(CUpti_Activity *record) {
   completed.device_id = static_cast<int>(kernel->deviceId);
   completed.duration_ns = kernel->end - kernel->start;
 
+  if (scalene_cupti_pm::is_active()) {
+    scalene_cupti_pm::counters_for_window(
+        kernel->start, kernel->end, completed.counters);
+  }
+
   std::lock_guard<std::mutex> lock(g_completed_mutex);
   g_completed_kernels.push_back(std::move(completed));
 }
@@ -330,6 +341,10 @@ static PyObject *cupti_start(PyObject * /*self*/, PyObject * /*args*/) {
 
   g_profiling.store(true);
   g_initialized.store(true);
+
+  // PM Sampling is optional: kernel timing works even if counter collection fails.
+  scalene_cupti_pm::start(0);
+
   Py_RETURN_NONE;
 }
 
@@ -347,6 +362,7 @@ static PyObject *cupti_stop(PyObject * /*self*/, PyObject * /*args*/) {
   }
 
   cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+  scalene_cupti_pm::stop();
 
   {
     std::lock_guard<std::mutex> lock(g_correlation_mutex);
@@ -360,14 +376,39 @@ static PyObject *cupti_flush(PyObject * /*self*/, PyObject * /*args*/) {
   if (!g_initialized.load()) {
     Py_RETURN_NONE;
   }
+  // Pull PM samples before flushing kernel activity so attribution sees them.
+  scalene_cupti_pm::flush();
   cuptiActivityFlushAll(0);
   Py_RETURN_NONE;
 }
 
 static PyObject *make_kernel_tuple(const CompletedKernel &kernel) {
-  return Py_BuildValue("(s,i,i,K)", kernel.filename.c_str(), kernel.lineno,
-                       kernel.device_id,
-                       static_cast<unsigned long long>(kernel.duration_ns));
+  if (kernel.counters.empty()) {
+    return Py_BuildValue("(s,i,i,K)", kernel.filename.c_str(), kernel.lineno,
+                         kernel.device_id,
+                         static_cast<unsigned long long>(kernel.duration_ns));
+  }
+
+  PyObject *counter_dict = PyDict_New();
+  if (counter_dict == nullptr) {
+    return nullptr;
+  }
+  for (const auto &entry : kernel.counters) {
+    PyObject *value = PyFloat_FromDouble(entry.second);
+    if (value == nullptr ||
+        PyDict_SetItemString(counter_dict, entry.first.c_str(), value) < 0) {
+      Py_XDECREF(value);
+      Py_DECREF(counter_dict);
+      return nullptr;
+    }
+    Py_DECREF(value);
+  }
+
+  PyObject *tuple = Py_BuildValue(
+      "(s,i,i,KO)", kernel.filename.c_str(), kernel.lineno, kernel.device_id,
+      static_cast<unsigned long long>(kernel.duration_ns), counter_dict);
+  Py_DECREF(counter_dict);
+  return tuple;
 }
 
 static PyObject *cupti_drain(PyObject * /*self*/, PyObject * /*args*/) {

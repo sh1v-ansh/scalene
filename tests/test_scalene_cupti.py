@@ -7,6 +7,7 @@ CUPTI backend.
 
 from __future__ import annotations
 
+import importlib.util
 from unittest.mock import MagicMock
 
 import pytest
@@ -128,6 +129,8 @@ class TestGPUStatistics:
 
 class TestScaleneCUPTI:
     def test_unavailable_without_native_backend(self) -> None:
+        if importlib.util.find_spec("scalene.scalene_cupti_backend") is not None:
+            pytest.skip("native backend is built on this machine")
         cupti = ScaleneCUPTI()
         assert cupti.is_available() is False
         assert cupti.supports_pm_sampling() is False
