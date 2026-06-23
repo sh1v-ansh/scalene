@@ -22,9 +22,11 @@ def main() -> None:
 
     cupti.start()
     try:
-        x = torch.randn(2048, 2048, device="cuda")
         for _ in range(20):
-            y = x @ x.T
+            # Fresh allocations each iter so DRAM bytes are not always zero (L2 hot).
+            a = torch.randn(2048, 2048, device="cuda")
+            b = torch.randn(2048, 2048, device="cuda")
+            y = a @ b
             torch.cuda.synchronize()
 
         cupti.flush()

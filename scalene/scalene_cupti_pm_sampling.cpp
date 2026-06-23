@@ -108,16 +108,16 @@ const char *kSyncStallCandidates[] = {
 };
 
 const MetricSlot kMetricSlots[] = {
-    // Bytes first: AD104 often fits only one counter group; this slot worked before.
-    {"dram__bytes.sum", kDramBytesCandidates, false},
+    // AD104 usually fits one counter group; prefer throughput % for BW/F columns.
     {"dram__throughput.avg.pct_of_peak_sustained_active", kDramBwCandidates,
      false},
     {"sm__throughput.avg.pct_of_peak_sustained_active", kSmThroughputCandidates,
      false},
-    {"smsp__sass_thread_inst_executed_op_ffma_pred_on.sum", kFfmaCandidates,
-     false},
     {"sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
      kTensorCoreCandidates, false},
+    {"dram__bytes.sum", kDramBytesCandidates, false},
+    {"smsp__sass_thread_inst_executed_op_ffma_pred_on.sum", kFfmaCandidates,
+     false},
     {"sm__warps_active.avg.pct_of_peak_sustained_active", kOccupancyCandidates,
      false},
     {"smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio",
@@ -618,6 +618,13 @@ bool start(int device_index) {
   }
 
   g_pm_failure_reported.store(false);
+
+  std::fprintf(stderr, "Scalene: PM Sampling active (%zu metric",
+               g_metric_canonical.size());
+  for (const std::string &name : g_metric_canonical) {
+    std::fprintf(stderr, ", %s", name.c_str());
+  }
+  std::fputs(").\n", stderr);
 
   g_active.store(true);
   g_timestamp_offset = 0;
