@@ -5,6 +5,7 @@ import { sendPromptToOllama } from "./ollama";
 import { sendPromptToAmazon } from "./amazon";
 import { sendPromptToAzureOpenAI } from "./azure";
 import { countSpaces } from "./utils";
+import { cuptiOptimizationInsights } from "./cupti-display";
 import { WhiteLightning, WhiteExplosion } from "./gui-elements";
 
 declare const Prism: {
@@ -15,6 +16,7 @@ declare const Prism: {
 declare const globalThis: {
   profile: {
     gpu: boolean;
+    cupti_gpu?: boolean;
     files: Record<string, {
       lines: LineData[];
       imports: string[];
@@ -34,6 +36,11 @@ interface LineData {
   n_copy_mb_s: number;
   n_copy_mb: number;
   n_gpu_percent: number;
+  n_gpu_kernel_time_sec?: number;
+  n_gpu_arithmetic_intensity?: number;
+  n_gpu_dram_bw_pct?: number;
+  n_gpu_flops_pct?: number;
+  gpu_bottleneck?: string;
   start_region_line: number;
   end_region_line: number;
 }
@@ -157,8 +164,13 @@ function generateScaleneOptimizedCodeRequest(
   }
   if (includeGpuOptimizations) {
     promptParts.push(
-      `- GPU percent utilization: ${(100 * line.n_gpu_percent).toFixed(2)}%\n`
+      `- GPU percent utilization: ${line.n_gpu_percent.toFixed(2)}%\n`
     );
+    if (globalThis.profile?.cupti_gpu) {
+      for (const insight of cuptiOptimizationInsights(line)) {
+        promptParts.push(insight);
+      }
+    }
   }
   promptParts.push(`Optimized code:`);
   return promptParts.join("");

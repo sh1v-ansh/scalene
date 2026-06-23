@@ -5,6 +5,10 @@ import vegaEmbed from "vega-embed";
 import { Prism } from "./prism";
 import Tablesort from "./tablesort";
 import { proposeOptimization } from "./optimizations";
+import {
+  cuptiLineDisplayFields,
+  hasCuptiLineData,
+} from "./cupti-display";
 import { unescapeUnicode, memory_consumed_str, time_consumed_str } from "./utils";
 import {
   makeAwaitPie,
@@ -49,6 +53,11 @@ interface LineData {
   n_copy_mb: number;
   n_gpu_percent: number;
   n_gpu_peak_memory_mb: number;
+  n_gpu_kernel_time_sec?: number;
+  n_gpu_arithmetic_intensity?: number;
+  n_gpu_dram_bw_pct?: number;
+  n_gpu_flops_pct?: number;
+  gpu_bottleneck?: string;
   n_usage_fraction: number;
   n_malloc_mb: number;
   memory_samples: [number, number][];
@@ -106,6 +115,7 @@ interface Profile {
   files: Record<string, FileData>;
   gpu: boolean;
   gpu_device: string;
+  cupti_gpu?: boolean;
   memory: boolean;
   async_profile?: boolean;
   max_footprint_mb: number;
@@ -326,7 +336,8 @@ function makeTableHeader(
   memory: boolean,
   params: TableParams,
   hasNeuronData: boolean,
-  async_profile: boolean = false
+  async_profile: boolean = false,
+  cupti_gpu: boolean = false
 ): string {
   let tableTitle: string;
   if (params["functions"]) {
@@ -407,6 +418,32 @@ function makeTableHeader(
       color: CopyColor,
       width: 0,
       info: `Peak ${gpu_device} memory allocated by line / function (may be inaccurate if ${gpu_device} is not dedicated)`,
+    });
+  }
+  if (cupti_gpu) {
+    columns.push({
+      title: ["GPU", "kernel"],
+      color: CopyColor,
+      width: 0,
+      info: "CUPTI kernel time on this line (milliseconds, from Activity API — always recorded per kernel)",
+    });
+    columns.push({
+      title: ["GPU", "BW/F"],
+      color: CopyColor,
+      width: 0,
+      info: "CUPTI DRAM bandwidth and compute utilization (percent of peak)",
+    });
+    columns.push({
+      title: ["GPU", "AI"],
+      color: CopyColor,
+      width: 0,
+      info: "CUPTI arithmetic intensity (FLOP/byte)",
+    });
+    columns.push({
+      title: ["GPU", "bound"],
+      color: CopyColor,
+      width: 0,
+      info: "CUPTI bottleneck classification (sync, launch, occupancy, memory, compute)",
     });
   }
   if (hasNeuronData) {
@@ -544,7 +581,10 @@ function makeProfileLine(
       currline.n_peak_mb +
       currline.memory_samples.length +
       (currline.n_usage_fraction >= 0.01 ? 1 : 0);
-    region_has_gpu_results = region_has_gpu_results || line.n_gpu_percent >= 1.0;
+    region_has_gpu_results =
+      region_has_gpu_results ||
+      currline.n_gpu_percent >= 1.0 ||
+      (Boolean(prof.cupti_gpu) && hasCuptiLineData(currline));
   }
 
   if (propose_optimizations) {
@@ -564,6 +604,7 @@ function makeProfileLine(
     line.memory_samples.length +
     (line.n_usage_fraction >= 0.01 ? 1 : 0);
   const has_gpu_results = line.n_gpu_percent >= 1.0;
+  const has_cupti_results = Boolean(prof.cupti_gpu) && hasCuptiLineData(line);
   const has_nrt_results =
     (line.nrt_time_ms !== undefined && line.nrt_time_ms > 0) ||
     (line.nc_time_ms !== undefined && line.nc_time_ms > 0);
@@ -598,6 +639,7 @@ function makeProfileLine(
     total_time > 1.0 ||
     has_memory_results ||
     (has_gpu_results && prof.gpu && !hasNeuronData) ||
+    has_cupti_results ||
     has_nrt_results ||
     has_async_results ||
     (showExplosion &&
@@ -801,6 +843,26 @@ function makeProfileLine(
       )}${memStr}&nbsp;&nbsp;</font></td>`;
     }
   }
+  if (prof.cupti_gpu) {
+    const [kernelMs, util, aiStr, bound] = cuptiLineDisplayFields(line);
+    if (!has_cupti_results) {
+      s += '<td style="width: 60"></td>';
+      s += '<td style="width: 70"></td>';
+      s += '<td style="width: 50"></td>';
+      s += '<td style="width: 50"></td>';
+    } else {
+      const kernelSort = (line.n_gpu_kernel_time_sec ?? 0) * 1000;
+      s += `<td style="width: 60; vertical-align: middle" align="right" data-sort="${kernelSort}">`;
+      s += `<font style="font-size: small" color="${CopyColor}">${kernelMs}&nbsp;&nbsp;</font></td>`;
+      const sortUtil = (line.n_gpu_dram_bw_pct ?? 0) + (line.n_gpu_flops_pct ?? 0);
+      s += `<td style="width: 70; vertical-align: middle" align="right" data-sort="${sortUtil}">`;
+      s += `<font style="font-size: small" color="${CopyColor}">${util}&nbsp;&nbsp;</font></td>`;
+      s += `<td style="width: 50; vertical-align: middle" align="right" data-sort="${line.n_gpu_arithmetic_intensity ?? 0}">`;
+      s += `<font style="font-size: small" color="${CopyColor}">${aiStr}&nbsp;&nbsp;</font></td>`;
+      s += `<td style="width: 50; vertical-align: middle" align="right">`;
+      s += `<font style="font-size: small" color="${CopyColor}">${bound}&nbsp;&nbsp;</font></td>`;
+    }
+  }
 
   if (hasNeuronData) {
     if (
@@ -846,6 +908,7 @@ function makeProfileLine(
     total_time ||
     has_memory_results ||
     (has_gpu_results && prof.gpu && !hasNeuronData) ||
+    has_cupti_results ||
     has_nrt_results ||
     end_region_line !== start_region_line
       ? ""
@@ -2791,7 +2854,7 @@ async function display(prof: Profile): Promise<void> {
     tableID++;
     s += makeTableHeader(ff[0], prof.gpu, prof.gpu_device, prof.memory, {
       functions: false,
-    }, hasNeuronData, prof.async_profile || false);
+    }, hasNeuronData, prof.async_profile || false, prof.cupti_gpu || false);
     s += "<tbody>";
     // Compute all docstring lines
     const linesArray = ff[1].lines.map((entry) => entry.line);
@@ -2808,6 +2871,8 @@ async function display(prof: Profile): Promise<void> {
         line.memory_samples.length +
         (line.n_usage_fraction >= 0.01 ? 1 : 0);
       const has_gpu_results = line.n_gpu_percent >= 1.0;
+      const has_cupti_results =
+        Boolean(prof.cupti_gpu) && hasCuptiLineData(line);
       const has_nrt_results =
         (line.nrt_time_ms !== undefined && line.nrt_time_ms > 0) ||
         (line.nc_time_ms !== undefined && line.nc_time_ms > 0);
@@ -2816,6 +2881,7 @@ async function display(prof: Profile): Promise<void> {
         total_time > 1.0 ||
         has_memory_results ||
         (has_gpu_results && prof.gpu && !hasNeuronData) ||
+        has_cupti_results ||
         has_nrt_results;
 
       if (hasProfileData && line.start_function_line > 0) {
@@ -2878,7 +2944,7 @@ async function display(prof: Profile): Promise<void> {
       s += `<table class="profile table table-hover table-condensed" id="table-${tableID}">`;
       s += makeTableHeader(ff[0], prof.gpu, prof.gpu_device, prof.memory, {
         functions: true,
-      }, hasNeuronData, prof.async_profile || false);
+      }, hasNeuronData, prof.async_profile || false, prof.cupti_gpu || false);
       s += "<tbody>";
       tableID++;
       const fnPieAngles = { await: 0, gpu: 0 };
