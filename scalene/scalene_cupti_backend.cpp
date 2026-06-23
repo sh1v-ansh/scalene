@@ -440,8 +440,10 @@ static void CUPTIAPI api_callback(void * /*userdata*/,
     store_launch_attribution(cb_info->correlationId, std::move(line));
   } else {
     record_sync_event(std::move(line));
-    // Queue kernel activity from this sync point; PM counters attach at drain.
+    // Sync returns after pending kernels finish; flush PM then Activity so drain
+    // can attach counters to kernels still in the completion queue.
     if (g_initialized.load()) {
+      scalene_cupti_pm::flush();
       cuptiActivityFlushAll(0);
     }
   }
@@ -547,6 +549,8 @@ static PyObject *cupti_flush(PyObject * /*self*/, PyObject * /*args*/) {
   if (!g_initialized.load()) {
     Py_RETURN_NONE;
   }
+  // PM decode before Activity flush: kernels processed here get counters at drain.
+  scalene_cupti_pm::flush();
   cuptiActivityFlushAll(0);
   Py_RETURN_NONE;
 }
