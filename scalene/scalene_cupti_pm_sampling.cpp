@@ -108,11 +108,12 @@ const char *kSyncStallCandidates[] = {
 };
 
 const MetricSlot kMetricSlots[] = {
+    // Bytes first: AD104 often fits only one counter group; this slot worked before.
+    {"dram__bytes.sum", kDramBytesCandidates, false},
     {"dram__throughput.avg.pct_of_peak_sustained_active", kDramBwCandidates,
      false},
     {"sm__throughput.avg.pct_of_peak_sustained_active", kSmThroughputCandidates,
      false},
-    {"dram__bytes.sum", kDramBytesCandidates, false},
     {"smsp__sass_thread_inst_executed_op_ffma_pred_on.sum", kFfmaCandidates,
      false},
     {"sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
@@ -122,6 +123,23 @@ const MetricSlot kMetricSlots[] = {
     {"smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio",
      kSyncStallCandidates, false},
 };
+
+std::atomic<bool> g_pm_failure_reported{false};
+
+void report_pm_start_failure(const char *stage, CUptiResult result) {
+  if (g_pm_failure_reported.exchange(true)) {
+    return;
+  }
+  if (result != CUPTI_SUCCESS) {
+    const char *err = nullptr;
+    cuptiGetResultString(result, &err);
+    std::fprintf(stderr,
+                 "Scalene: PM Sampling failed at %s (%s).\n", stage,
+                 err != nullptr ? err : "unknown");
+  } else {
+    std::fprintf(stderr, "Scalene: PM Sampling failed at %s.\n", stage);
+  }
+}
 
 bool cupti_ok(CUptiResult result) { return result == CUPTI_SUCCESS; }
 
@@ -231,10 +249,30 @@ bool populate_metrics(CUpti_Profiler_Host_Object *host, size_t num_slots) {
   return !g_metric_names.empty();
 }
 
+bool populate_single_slot(CUpti_Profiler_Host_Object *host, size_t slot_index) {
+  g_metric_names.clear();
+  g_metric_storage.clear();
+  g_metric_canonical.clear();
+  const size_t max_slots = sizeof(kMetricSlots) / sizeof(kMetricSlots[0]);
+  if (slot_index >= max_slots) {
+    return false;
+  }
+  add_metric_slot(host, kMetricSlots[slot_index]);
+  return !g_metric_names.empty();
+}
+
+bool try_build_config(CUpti_Profiler_Host_Object *host) {
+  if (g_metric_names.empty()) {
+    return false;
+  }
+  return finalize_config_image(host);
+}
+
 bool create_config_image() {
   const size_t max_slots = sizeof(kMetricSlots) / sizeof(kMetricSlots[0]);
-  // Counter groups that fit in HW vary by chip; peel off slots until config builds.
-  for (size_t num_slots = max_slots; num_slots >= 1; --num_slots) {
+
+  auto attempt = [](bool (*populate)(CUpti_Profiler_Host_Object *, size_t),
+                    size_t arg) -> bool {
     CUpti_Profiler_Host_Initialize_Params host_init = {
         CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
     host_init.profilerType = CUPTI_PROFILER_TYPE_PM_SAMPLING;
@@ -247,10 +285,20 @@ bool create_config_image() {
       return false;
     }
     CUpti_Profiler_Host_Object *host = host_init.pHostObject;
-    const bool ok =
-        populate_metrics(host, num_slots) && finalize_config_image(host);
+    const bool ok = populate(host, arg) && try_build_config(host);
     deinit_host_object(host);
-    if (ok) {
+    return ok;
+  };
+
+  // Try all slots together first (each slot adds at most one metric).
+  for (size_t num_slots = max_slots; num_slots >= 1; --num_slots) {
+    if (attempt(populate_metrics, num_slots)) {
+      return true;
+    }
+  }
+  // Prefix peeling can miss a lone slot (e.g. dram bytes is slot 3); try each alone.
+  for (size_t slot_index = 0; slot_index < max_slots; ++slot_index) {
+    if (attempt(populate_single_slot, slot_index)) {
       return true;
     }
   }
@@ -413,13 +461,16 @@ bool start(int device_index) {
     return false;
   }
   if (!ensure_cuda_ready(device_index)) {
+    report_pm_start_failure("cuda context", CUPTI_SUCCESS);
     g_pm_start_failed.store(true);
     return false;
   }
 
   CUpti_Profiler_Initialize_Params profiler_init = {
       CUpti_Profiler_Initialize_Params_STRUCT_SIZE};
-  if (!cupti_ok(cuptiProfilerInitialize(&profiler_init))) {
+  const CUptiResult profiler_init_result = cuptiProfilerInitialize(&profiler_init);
+  if (!cupti_ok(profiler_init_result)) {
+    report_pm_start_failure("cuptiProfilerInitialize", profiler_init_result);
     g_pm_start_failed.store(true);
     return false;
   }
@@ -440,11 +491,13 @@ bool start(int device_index) {
     return false;
   }
   if (!create_config_image()) {
+    report_pm_start_failure("metric config", CUPTI_SUCCESS);
     shutdown_locked();
     g_pm_start_failed.store(true);
     return false;
   }
   if (!init_host_object()) {
+    report_pm_start_failure("profiler host init", CUPTI_SUCCESS);
     shutdown_locked();
     g_pm_start_failed.store(true);
     return false;
@@ -453,8 +506,11 @@ bool start(int device_index) {
   CUpti_PmSampling_Enable_Params enable = {
       CUpti_PmSampling_Enable_Params_STRUCT_SIZE};
   enable.deviceIndex = device_index;
-  if (!cupti_ok(cuptiPmSamplingEnable(&enable))) {
+  const CUptiResult enable_result = cuptiPmSamplingEnable(&enable);
+  if (!cupti_ok(enable_result)) {
+    report_pm_start_failure("cuptiPmSamplingEnable", enable_result);
     shutdown_locked();
+    g_pm_start_failed.store(true);
     return false;
   }
   g_pm_sampler = enable.pPmSamplingObject;
@@ -476,7 +532,15 @@ bool start(int device_index) {
     config.hwBufferAppendMode =
         CUPTI_PM_SAMPLING_HARDWARE_BUFFER_APPEND_MODE_KEEP_OLDEST;
   }
-  if (!cupti_ok(cuptiPmSamplingSetConfig(&config)) || !init_counter_data_image()) {
+  const CUptiResult config_result = cuptiPmSamplingSetConfig(&config);
+  if (!cupti_ok(config_result)) {
+    report_pm_start_failure("cuptiPmSamplingSetConfig", config_result);
+    shutdown_locked();
+    g_pm_start_failed.store(true);
+    return false;
+  }
+  if (!init_counter_data_image()) {
+    report_pm_start_failure("counter data image", CUPTI_SUCCESS);
     shutdown_locked();
     g_pm_start_failed.store(true);
     return false;
@@ -485,10 +549,15 @@ bool start(int device_index) {
   CUpti_PmSampling_Start_Params start_params = {
       CUpti_PmSampling_Start_Params_STRUCT_SIZE};
   start_params.pPmSamplingObject = g_pm_sampler;
-  if (!cupti_ok(cuptiPmSamplingStart(&start_params))) {
+  const CUptiResult start_result = cuptiPmSamplingStart(&start_params);
+  if (!cupti_ok(start_result)) {
+    report_pm_start_failure("cuptiPmSamplingStart", start_result);
     shutdown_locked();
+    g_pm_start_failed.store(true);
     return false;
   }
+
+  g_pm_failure_reported.store(false);
 
   g_active.store(true);
   g_timestamp_offset = 0;
