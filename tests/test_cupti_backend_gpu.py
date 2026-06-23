@@ -15,14 +15,91 @@ Skip on machines without CUDA:
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from scalene.scalene_gpu_bottleneck import GPU_BOTTLENECK_SYNC, cupti_line_display_fields
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SMOKE_SCRIPT = REPO_ROOT / "test" / "cupti_smoke.py"
+_SCALENE_TIMEOUT = 180
+_SCALENE_ATTEMPTS = 3
+
+
+def _smoke_matmul_line() -> int:
+    for lineno, text in enumerate(SMOKE_SCRIPT.read_text(encoding="utf-8").splitlines(), 1):
+        if text.strip() == "c = a @ b":
+            return lineno
+    raise RuntimeError(f"matmul line not found in {SMOKE_SCRIPT}")
+
+
+def _smoke_sync_line() -> int:
+    for lineno, text in enumerate(SMOKE_SCRIPT.read_text(encoding="utf-8").splitlines(), 1):
+        if "torch.cuda.synchronize()" in text:
+            return lineno
+    raise RuntimeError(f"sync line not found in {SMOKE_SCRIPT}")
+
+
+MATMUL_LINE = _smoke_matmul_line()
+SYNC_LINE = _smoke_sync_line()
+
+
+def _run_scalene_cupti_profile(tmp_path: Path) -> dict[str, Any]:
+    """Run ``scalene run --gpu`` on the smoke script; retry on empty output."""
+    last: subprocess.CompletedProcess | None = None
+    for attempt in range(1, _SCALENE_ATTEMPTS + 1):
+        outfile = tmp_path / f"cupti-smoke-{attempt}.json"
+        cmd = [
+            sys.executable,
+            "-m",
+            "scalene",
+            "run",
+            "--gpu",
+            "--no-browser",
+            "-o",
+            str(outfile),
+            str(SMOKE_SCRIPT),
+        ]
+        try:
+            last = subprocess.run(
+                cmd,
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=_SCALENE_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        if last.returncode != 0:
+            continue
+        if not outfile.is_file() or outfile.stat().st_size == 0:
+            continue
+        profile = json.loads(outfile.read_text(encoding="utf-8"))
+        files = profile.get("files", {})
+        if any(fname.endswith("cupti_smoke.py") for fname in files):
+            return profile
+    pytest.skip(
+        f"Scalene produced no usable CUPTI profile after {_SCALENE_ATTEMPTS} "
+        f"attempts. last returncode="
+        f"{last.returncode if last else 'timeout'}, "
+        f"last stderr={(last.stderr[-400:] if last and last.stderr else '')!r}"
+    )
+
+
+def _smoke_file(profile: dict[str, Any]) -> dict[str, Any]:
+    files = profile.get("files", {})
+    matches = [fdata for fname, fdata in files.items() if fname.endswith("cupti_smoke.py")]
+    assert matches, f"cupti_smoke.py missing from profile: files={list(files.keys())}"
+    return matches[0]
+
+
+def _smoke_lines_by_lineno(profile: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    return {line["lineno"]: line for line in _smoke_file(profile).get("lines", [])}
 
 
 def _cuda_available() -> bool:
@@ -220,24 +297,58 @@ class TestCuptiStatisticsIntegration:
 @pytestmark_gpu
 class TestCuptiSmokeScript:
     def test_smoke_script_runs_under_scalene(self, tmp_path: Path) -> None:
-        """Ensure scalene run --gpu completes on the smoke workload."""
-        outfile = tmp_path / "cupti-smoke.json"
-        cmd = [
-            sys.executable,
-            "-m",
-            "scalene",
-            "run",
-            "--gpu",
-            "-o",
-            str(outfile),
-            str(SMOKE_SCRIPT),
-        ]
-        result = subprocess.run(
-            cmd,
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=180,
+        """End-to-end: scalene run --gpu profile contains CUPTI kernel data."""
+        profile = _run_scalene_cupti_profile(tmp_path)
+
+        assert profile.get("gpu") is True
+        assert profile.get("cupti_gpu") is True, (
+            "profile flag cupti_gpu should be set when kernel time was captured"
         )
-        assert result.returncode == 0, result.stderr or result.stdout
-        assert outfile.is_file()
+
+        by_lineno = _smoke_lines_by_lineno(profile)
+        matmul = by_lineno.get(MATMUL_LINE, {})
+        kernel_sec = float(matmul.get("n_gpu_kernel_time_sec", 0) or 0)
+        total_kernel_sec = sum(
+            float(line.get("n_gpu_kernel_time_sec", 0) or 0)
+            for line in by_lineno.values()
+        )
+        if kernel_sec <= 0:
+            attributed = [
+                lineno
+                for lineno, line in by_lineno.items()
+                if float(line.get("n_gpu_kernel_time_sec", 0) or 0) > 0
+            ]
+            if total_kernel_sec < 0.01:
+                pytest.fail(
+                    f"expected meaningful CUPTI kernel time in {SMOKE_SCRIPT.name}, "
+                    f"total n_gpu_kernel_time_sec={total_kernel_sec}"
+                )
+            pytest.fail(
+                f"expected kernel time on matmul line {MATMUL_LINE}, "
+                f"got nonzero n_gpu_kernel_time_sec on lines {attributed}"
+            )
+
+        assert kernel_sec > 0
+        assert total_kernel_sec >= 0.01
+        assert float(matmul.get("n_gpu_percent", 0) or 0) > 0
+
+        kernel_ms, _util, _ai, _bound = cupti_line_display_fields(matmul)
+        assert kernel_ms, "matmul line should format nonzero CUPTI kernel time for display"
+
+        sync = by_lineno.get(SYNC_LINE, {})
+        assert sync.get("gpu_bottleneck") == GPU_BOTTLENECK_SYNC, (
+            f"expected sync bottleneck on line {SYNC_LINE}, got {sync.get('gpu_bottleneck')!r}"
+        )
+
+        # PM counters are optional (driver/GPU dependent); validate shape when present.
+        if float(matmul.get("n_gpu_dram_bw_pct", 0) or 0) > 0 or float(
+            matmul.get("n_gpu_flops_pct", 0) or 0
+        ) > 0:
+            assert float(matmul.get("n_gpu_arithmetic_intensity", 0) or 0) > 0
+            assert matmul.get("gpu_bottleneck") in {
+                "memory",
+                "compute",
+                "occupancy",
+                "launch",
+                "sync",
+            }

@@ -9,8 +9,6 @@ Profile with Scalene (requires Volta+ GPU and a built CUPTI backend):
 
 from __future__ import annotations
 
-# Lines annotated below are intentionally simple so integration tests can check
-# that kernel time lands on the matmul line rather than on imports.
 
 def main() -> None:
     import torch
@@ -23,10 +21,13 @@ def main() -> None:
     a = torch.randn(size, size, device=device)
     b = torch.randn(size, size, device=device)
 
-    # CUPTI_CHUNK_A_TARGET_LINE — kernels launched here should be attributed here.
-    for _ in range(5):
+    # CUPTI_CHUNK_A_TARGET_LINE — kernels launched on the next line.
+    # Sync each iteration so kernel completions are visible to CUPTI during the
+    # run (async bursts followed by one synchronize are a known edge case).
+    # 50 iterations gives ~100–400 ms of GPU time for PM Sampling tests.
+    for _ in range(50):
         c = a @ b
-    torch.cuda.synchronize()
+        torch.cuda.synchronize()
     print(c[0, 0].item())
 
 

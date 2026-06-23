@@ -13,6 +13,7 @@ from scalene.scalene_gpu_bottleneck import (
     classify_gpu_bottleneck,
     cupti_line_display_fields,
     format_gpu_bottleneck,
+    format_gpu_kernel_time_ms,
 )
 from scalene.scalene_statistics import (
     GPU_COUNTER_ACHIEVED_OCCUPANCY,
@@ -115,6 +116,15 @@ class TestGPUStatisticsBottleneck:
         }
 
 
+class TestFormatGpuKernelTime:
+    def test_format_gpu_kernel_time_ms(self) -> None:
+        assert format_gpu_kernel_time_ms(0.0) == ""
+        assert format_gpu_kernel_time_ms(0.0005) == "0.500"
+        assert format_gpu_kernel_time_ms(0.0036) == "3.60"
+        assert format_gpu_kernel_time_ms(0.05) == "50.0"
+        assert format_gpu_kernel_time_ms(0.25) == "250"
+
+
 class TestFormatGpuBottleneck:
     def test_format_gpu_bottleneck(self) -> None:
         assert format_gpu_bottleneck(GPU_BOTTLENECK_MEMORY) == "mem"
@@ -162,14 +172,16 @@ class TestCuptiJsonOutput:
         }
 
     def test_cupti_line_display_fields(self) -> None:
-        util, ai, bound = cupti_line_display_fields(
+        kernel_ms, util, ai, bound = cupti_line_display_fields(
             {
+                "n_gpu_kernel_time_sec": 0.5,
                 "n_gpu_dram_bw_pct": 72.0,
                 "n_gpu_flops_pct": 45.0,
                 "n_gpu_arithmetic_intensity": 8.5,
                 "gpu_bottleneck": GPU_BOTTLENECK_MEMORY,
             }
         )
+        assert kernel_ms == "500"
         assert util == "72/45"
         assert ai == "8.5"
         assert bound == "mem"
