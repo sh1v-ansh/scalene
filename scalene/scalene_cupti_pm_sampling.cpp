@@ -66,10 +66,14 @@ std::vector<std::string> g_metric_storage;
 std::mutex g_samples_mutex;
 std::vector<SampleMetrics> g_samples;
 size_t g_processed_sample_count = 0;
+// Activity and PM timestamps can use different epochs; calibrate once per session.
+int64_t g_timestamp_offset = 0;
+bool g_offset_calibrated = false;
 
 const char *kRequestedMetrics[] = {
     "dram__bytes.sum",
     "smsp__sass_thread_inst_executed_op_fp32_pred_on.sum",
+    "smsp__sass_thread_inst_executed_op_ffma_pred_on.sum",
     "sm__cycles_active.sum",
     "sm__warps_active.avg.pct_of_peak_sustained_active",
     "lts__t_sector_hit_rate.pct",
@@ -313,6 +317,8 @@ void shutdown_locked() {
   g_metric_storage.clear();
   g_chip_name.clear();
   g_active.store(false);
+  g_timestamp_offset = 0;
+  g_offset_calibrated = false;
 }
 
 }  // namespace
@@ -403,6 +409,8 @@ bool start(int device_index) {
   }
 
   g_active.store(true);
+  g_timestamp_offset = 0;
+  g_offset_calibrated = false;
   return true;
 }
 
@@ -449,6 +457,35 @@ void flush() {
   }
 }
 
+bool metric_is_rate(const char *name) {
+  return std::strstr(name, ".pct") != nullptr ||
+         std::strstr(name, ".ratio") != nullptr ||
+         std::strstr(name, ".avg.") != nullptr;
+}
+
+void calibrate_timestamp_offset(uint64_t kernel_start_ns) {
+  if (g_offset_calibrated || g_samples.empty()) {
+    return;
+  }
+  // Align the first kernel window to the nearest PM sample start.
+  uint64_t nearest = g_samples[0].start_ns;
+  uint64_t best_delta = (kernel_start_ns > nearest)
+                            ? (kernel_start_ns - nearest)
+                            : (nearest - kernel_start_ns);
+  for (const SampleMetrics &sample : g_samples) {
+    const uint64_t delta = (kernel_start_ns > sample.start_ns)
+                               ? (kernel_start_ns - sample.start_ns)
+                               : (sample.start_ns - kernel_start_ns);
+    if (delta < best_delta) {
+      best_delta = delta;
+      nearest = sample.start_ns;
+    }
+  }
+  g_timestamp_offset =
+      static_cast<int64_t>(kernel_start_ns) - static_cast<int64_t>(nearest);
+  g_offset_calibrated = true;
+}
+
 void counters_for_window(uint64_t start_ns, uint64_t end_ns,
                          std::unordered_map<std::string, double> &out) {
   if (start_ns >= end_ns) {
@@ -456,12 +493,28 @@ void counters_for_window(uint64_t start_ns, uint64_t end_ns,
   }
 
   std::lock_guard<std::mutex> lock(g_samples_mutex);
+  if (g_samples.empty()) {
+    return;
+  }
+  calibrate_timestamp_offset(start_ns);
+
+  const int64_t adj_start =
+      static_cast<int64_t>(start_ns) - g_timestamp_offset;
+  const int64_t adj_end = static_cast<int64_t>(end_ns) - g_timestamp_offset;
+  if (adj_end <= adj_start) {
+    return;
+  }
+
+  std::unordered_map<std::string, double> rate_weight;
+
   for (const SampleMetrics &sample : g_samples) {
     if (sample.end_ns <= sample.start_ns) {
       continue;
     }
-    const uint64_t overlap_start = std::max(start_ns, sample.start_ns);
-    const uint64_t overlap_end = std::min(end_ns, sample.end_ns);
+    const uint64_t overlap_start =
+        std::max(static_cast<uint64_t>(adj_start), sample.start_ns);
+    const uint64_t overlap_end =
+        std::min(static_cast<uint64_t>(adj_end), sample.end_ns);
     if (overlap_end <= overlap_start) {
       continue;
     }
@@ -470,7 +523,19 @@ void counters_for_window(uint64_t start_ns, uint64_t end_ns,
     const double overlap_fraction =
         static_cast<double>(overlap_end - overlap_start) / sample_duration;
     for (const auto &entry : sample.values) {
-      out[entry.first] += entry.second * overlap_fraction;
+      if (metric_is_rate(entry.first.c_str())) {
+        out[entry.first] += entry.second * overlap_fraction;
+        rate_weight[entry.first] += overlap_fraction;
+      } else {
+        out[entry.first] += entry.second * overlap_fraction;
+      }
+    }
+  }
+
+  for (auto &entry : out) {
+    const auto weight_it = rate_weight.find(entry.first);
+    if (weight_it != rate_weight.end() && weight_it->second > 0.0) {
+      entry.second /= weight_it->second;
     }
   }
 }

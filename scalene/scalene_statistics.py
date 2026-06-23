@@ -480,6 +480,7 @@ class MemoryStatistics:
 # Roofline model inputs: floating-point operations divided by bytes moved.
 GPU_COUNTER_DRAM_BYTES = "dram__bytes.sum"
 GPU_COUNTER_FP32_OPS = "smsp__sass_thread_inst_executed_op_fp32_pred_on.sum"
+GPU_COUNTER_FFMA_OPS = "smsp__sass_thread_inst_executed_op_ffma_pred_on.sum"
 
 # Utilization and throughput metrics used when classifying bottlenecks.
 GPU_COUNTER_SM_CYCLES = "sm__cycles_active.sum"
@@ -605,7 +606,8 @@ class GPUStatistics:
         if bytes_moved <= 0.0:
             return 0.0
         fp32_ops = counters.get(GPU_COUNTER_FP32_OPS, 0.0)
-        return fp32_ops / bytes_moved
+        ffma_ops = counters.get(GPU_COUNTER_FFMA_OPS, 0.0)
+        return (fp32_ops + 2.0 * ffma_ops) / bytes_moved
 
     def record_kernel(
         self,
