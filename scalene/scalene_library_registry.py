@@ -9,6 +9,27 @@ from __future__ import annotations
 
 from scalene.scalene_library_profiler import ScaleneLibraryProfiler
 
+# When Scalene CUPTI owns GPU profiling, framework tracers must not start
+# competing CUPTI/Kineto sessions (TensorFlow profiler, torch CUDA, etc.).
+_cupti_owns_gpu_profiling: bool = False
+
+
+def set_cupti_owns_gpu_profiling(active: bool) -> None:
+    global _cupti_owns_gpu_profiling
+    _cupti_owns_gpu_profiling = active
+
+
+def cupti_owns_gpu_profiling() -> bool:
+    return _cupti_owns_gpu_profiling
+
+
+def _skip_profiler_for_cupti(profiler: ScaleneLibraryProfiler) -> bool:
+    if not _cupti_owns_gpu_profiling:
+        return False
+    # TensorFlow Kineto and torch.profiler both call cuptiProfilerInitialize and
+    # break PM Sampling / multi-pass metric rotation on Ada.
+    return profiler.name in ("TensorFlow", "PyTorch")
+
 
 class LibraryProfilerRegistry:
     """Registry for managing multiple library profilers.
@@ -69,6 +90,8 @@ class LibraryProfilerRegistry:
     def start_all(self) -> None:
         """Start all registered profilers."""
         for profiler in self._profilers:
+            if _skip_profiler_for_cupti(profiler):
+                continue
             profiler.start()
 
     def stop_all(self) -> None:

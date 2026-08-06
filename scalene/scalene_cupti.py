@@ -25,12 +25,45 @@ import contextlib
 import os
 import sys
 from pathlib import Path
-from typing import List, Tuple
+from typing import Any, Dict, List, Tuple, Union
 
 # The minimum GPU compute capability that supports CUPTI PM Sampling. 7.0 is
 # the Volta generation; anything older (e.g. the Pascal-based 10-series at 6.x)
-# cannot collect the performance counters and is treated as unsupported.
-_MIN_COMPUTE_CAPABILITY: Tuple[int, int] = (7, 0)
+# cannot collect the performance counters.
+_MIN_PM_COMPUTE_CAPABILITY: Tuple[int, int] = (7, 0)
+# Activity API kernel timing works on Kepler and newer.
+_MIN_ACTIVITY_COMPUTE_CAPABILITY: Tuple[int, int] = (3, 5)
+
+# Drain record layout from scalene_cupti_backend.make_kernel_tuple:
+# (filename, lineno, device_id, duration_ns, start_ns, end_ns, counters[, meta]).
+_KERNEL_RECORD_LEN = 7
+_KERNEL_RECORD_LEN_WITH_META = 8
+
+
+def parse_kernel_record(
+    record: tuple[Any, ...],
+) -> Tuple[str, int, int, int, int, int, Dict[str, float], Dict[str, Any]]:
+    """Parse a native drain tuple into attribution, timing, PM counters, and meta."""
+    filename = str(record[0])
+    lineno = int(record[1])
+    device_id = int(record[2])
+    duration_ns = int(record[3])
+    meta: Dict[str, Any] = {}
+    if len(record) >= _KERNEL_RECORD_LEN:
+        start_ns = int(record[4])
+        end_ns = int(record[5])
+        counters_raw = record[6]
+        counters = dict(counters_raw) if counters_raw else {}
+        if len(record) >= _KERNEL_RECORD_LEN_WITH_META and isinstance(record[7], dict):
+            meta = dict(record[7])
+        return filename, lineno, device_id, duration_ns, start_ns, end_ns, counters, meta
+    # Legacy tuples: counters only in element 4 when present.
+    start_ns = 0
+    end_ns = 0
+    counters: Dict[str, float] = {}
+    if len(record) > 4 and isinstance(record[4], dict):
+        counters = dict(record[4])
+    return filename, lineno, device_id, duration_ns, start_ns, end_ns, counters, meta
 
 
 def _ensure_cuda_dll_paths() -> None:
@@ -75,6 +108,8 @@ class ScaleneCUPTI:
         self._backend = None
         self._available = False
         self._supports_pm = False
+        self._pm_enabled = True
+        self._pm_mode = 0
         self._num_gpus = 0
         self._compute_capabilities: List[Tuple[int, int]] = []
 
@@ -96,13 +131,15 @@ class ScaleneCUPTI:
         if self._num_gpus == 0:
             return
 
-        # Step 3: PM Sampling must be supported on every GPU we might profile, so
-        # we require all of them to meet the minimum compute capability. If even
-        # one is too old, profiling stays off and Scalene uses NVML instead.
+        # Step 3: PM Sampling requires Volta+ on every GPU. Activity API kernel
+        # timing is available on older GPUs when --no-gpu-pm is used.
         self._supports_pm = all(
-            cc >= _MIN_COMPUTE_CAPABILITY for cc in self._compute_capabilities
+            cc >= _MIN_PM_COMPUTE_CAPABILITY for cc in self._compute_capabilities
         )
-        self._available = self._supports_pm
+        self._available = all(
+            cc >= _MIN_ACTIVITY_COMPUTE_CAPABILITY
+            for cc in self._compute_capabilities
+        )
 
     def _probe_devices(self) -> None:
         with contextlib.suppress(Exception):
@@ -127,6 +164,17 @@ class ScaleneCUPTI:
     def supports_pm_sampling(self) -> bool:
         """Whether every detected GPU supports CUPTI PM Sampling (Volta or newer)."""
         return self._supports_pm
+
+    def set_pm_enabled(self, enabled: bool) -> None:
+        """Enable or disable PM Sampling (Activity kernel timing is unaffected)."""
+        self._pm_enabled = enabled
+        if self._backend is not None:
+            setter = getattr(self._backend, "set_pm_enabled", None)
+            if setter is not None:
+                setter(enabled)
+
+    def pm_enabled(self) -> bool:
+        return self._pm_enabled
 
     def num_gpus(self) -> int:
         return self._num_gpus
@@ -160,19 +208,22 @@ class ScaleneCUPTI:
         if self._available:
             self._call_backend("flush")
 
-    def drain(self) -> list:
+    def drain(self, force: bool = False) -> list:
         """Return and clear finished GPU kernel records collected so far.
 
-        Each record is a tuple ``(filename, lineno, device_id, duration_ns)``,
-        optionally followed by a fifth element: a ``dict[str, float]`` of PM
-        Sampling counter values for that kernel's execution window. The backend
-        has already matched each kernel to the Python line that launched it.
+        Each record is a 7-tuple ``(filename, lineno, device_id, duration_ns,
+        start_ns, end_ns, counters)`` where ``counters`` is a ``dict[str, float]``
+        of PM Sampling values for that kernel's window (possibly empty). Older
+        backends may omit ``start_ns``/``end_ns``; use ``parse_kernel_record()``.
+
+        When ``force`` is True, drain every pending kernel even if PM counters
+        have not attached yet (used once at profile stop while PM is still active).
         Returns an empty list when profiling is unavailable.
         """
         if self._available and self._backend is not None:
             drain = getattr(self._backend, "drain", None)
             if drain is not None:
-                return list(drain())
+                return list(drain(force))
         return []
 
     def drain_sync_events(self) -> list:
@@ -187,6 +238,97 @@ class ScaleneCUPTI:
             if drain_sync is not None:
                 return list(drain_sync())
         return []
+
+    def query_pm_window(self, start_ns: int, end_ns: int) -> Dict[str, float]:
+        """Return PM counters overlapping an Activity timestamp window."""
+        if (
+            not self._available
+            or not self._pm_enabled
+            or self._backend is None
+            or start_ns >= end_ns
+        ):
+            return {}
+        query = getattr(self._backend, "query_pm_window", None)
+        if query is None:
+            return {}
+        result = query(start_ns, end_ns)
+        return dict(result) if result else {}
+
+    def set_pm_mode(self, mode: Union[bool, int] = False) -> None:
+        """Select sampled (False/0), multi-pass (True/1), or range (2) PM mode."""
+        if mode is True:
+            self._pm_mode = 1
+        elif mode is False:
+            self._pm_mode = 0
+        else:
+            self._pm_mode = int(mode)
+        if self._backend is not None:
+            setter = getattr(self._backend, "set_pm_mode", None)
+            if setter is not None:
+                setter(self._pm_mode)
+
+    @property
+    def pm_mode(self) -> int:
+        """Native PM mode: 0 sampled, 1 multipass, 2 range."""
+        return self._pm_mode
+
+    def set_range_targets(self, targets: list[tuple[str, int]]) -> None:
+        """Set file:line targets for range (precise) profiling."""
+        if self._backend is not None:
+            setter = getattr(self._backend, "set_range_targets", None)
+            if setter is not None:
+                setter([(p, ln) for p, ln in targets])
+
+    def set_preferred_pm_slot(self, slot_index: int) -> None:
+        """Prefer one metric slot in single-pass mode (-1 = auto)."""
+        if self._backend is not None:
+            setter = getattr(self._backend, "set_preferred_pm_slot", None)
+            if setter is not None:
+                setter(slot_index)
+
+    def maybe_rotate_pm_pass(self, device_index: int = -1) -> None:
+        """Rotate multi-pass PM when the interval elapsed (no-op in sampled mode)."""
+        if self._available and self._backend is not None:
+            rotate = getattr(self._backend, "maybe_rotate_pm_pass", None)
+            if rotate is not None:
+                rotate(device_index)
+
+    def primary_device(self) -> int:
+        """CUDA device index from recent kernel activity (0 if unknown)."""
+        if self._available and self._backend is not None:
+            getter = getattr(self._backend, "primary_device", None)
+            if getter is not None:
+                return int(getter())
+        return 0
+
+    def finalize_multipass(self) -> None:
+        """Archive the final multi-pass PM samples before profile stop."""
+        if self._available and self._backend is not None:
+            finalize = getattr(self._backend, "finalize_multipass", None)
+            if finalize is not None:
+                finalize()
+
+    def drain_range_merged(
+        self,
+    ) -> List[Tuple[str, int, Dict[str, float], Dict[str, Any]]]:
+        """Return cumulative exact counters for range-mode target lines."""
+        if not self._available or self._pm_mode != 2 or self._backend is None:
+            return []
+        drain = getattr(self._backend, "drain_range_merged", None)
+        if drain is None:
+            return []
+        rows = drain()
+        out: List[Tuple[str, int, Dict[str, float], Dict[str, Any]]] = []
+        for item in rows:
+            if not isinstance(item, tuple) or len(item) < 3:
+                continue
+            fname, lineno, counters = item[0], item[1], item[2]
+            meta: Dict[str, Any] = {}
+            if len(item) >= 4 and isinstance(item[3], dict):
+                meta = dict(item[3])
+            if isinstance(counters, dict):
+                out.append((str(fname), int(lineno), dict(counters), meta))
+        return out
 
     def _call_backend(self, name: str) -> None:
         if self._backend is None:

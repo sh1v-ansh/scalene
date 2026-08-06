@@ -129,6 +129,18 @@ class ScaleneParseArgs:
         "profile_exclude": "profile_exclude",
         # What to profile
         "gpu": "gpu",
+        "gpu-pm": "gpu_pm",
+        "gpu_pm": "gpu_pm",
+        "gpu-pm-multipass": "gpu_pm_multipass",
+        "gpu_pm_multipass": "gpu_pm_multipass",
+        "gpu-pm-metric": "gpu_pm_metric",
+        "gpu_pm_metric": "gpu_pm_metric",
+        "gpu-pm-precise": "gpu_pm_precise",
+        "gpu_pm_precise": "gpu_pm_precise",
+        "gpu-pm-precise-from-profile": "gpu_pm_precise_from_profile",
+        "gpu_pm_precise_from_profile": "gpu_pm_precise_from_profile",
+        "gpu-pm-precise-top": "gpu_pm_precise_top",
+        "gpu_pm_precise_top": "gpu_pm_precise_top",
         "memory": "memory",
         "stacks": "stacks",
         "profile-interval": "profile_interval",
@@ -359,6 +371,92 @@ class ScaleneParseArgs:
             const=True,
             default=None,
             help="profile GPU time and memory" if show_advanced else advanced_help,
+        )
+        parser.add_argument(
+            "--gpu-pm",
+            dest="gpu_pm",
+            action="store_true",
+            default=None,
+            help=(
+                "enable CUPTI PM hardware counters (DRAM BW %%, FLOPS %%, AI)"
+                if show_advanced
+                else advanced_help
+            ),
+        )
+        parser.add_argument(
+            "--no-gpu-pm",
+            dest="gpu_pm",
+            action="store_false",
+            help=(
+                "disable PM counters; keep per-line kernel time (no admin required)"
+                if show_advanced
+                else advanced_help
+            ),
+        )
+        parser.add_argument(
+            "--gpu-pm-multipass",
+            dest="gpu_pm_multipass",
+            action="store_true",
+            default=None,
+            help=(
+                "rotate PM metric configs during the run (full BW/F/AI on Ada; "
+                "higher overhead)"
+                if show_advanced
+                else advanced_help
+            ),
+        )
+        parser.add_argument(
+            "--gpu-pm-metric",
+            dest="gpu_pm_metric",
+            default=None,
+            metavar="METRIC",
+            help=(
+                "single-pass PM priority: dram-bw, sm, bytes, ffma, fp32, occupancy, "
+                "sync-stall, or slot index (0-7)"
+                if show_advanced
+                else advanced_help
+            ),
+        )
+        parser.add_argument(
+            "--gpu-pm-precise",
+            dest="gpu_pm_precise",
+            nargs="?",
+            const="auto",
+            default=None,
+            metavar="TARGETS",
+            help=(
+                "range profiling for exact counters on target line(s) — expert "
+                "roofline tier (higher overhead than PM sampling; not limited to "
+                "~20%% budget): file:line (comma-separated), 'auto' (multipass "
+                "discovery then range), or 'hot' (top line(s) from "
+                "--gpu-pm-precise-from-profile)"
+                if show_advanced
+                else advanced_help
+            ),
+        )
+        parser.add_argument(
+            "--gpu-pm-precise-from-profile",
+            dest="gpu_pm_precise_from_profile",
+            default=None,
+            metavar="PROFILE.json",
+            help=(
+                "prior Scalene JSON for --gpu-pm-precise=hot (top lines by GPU ms)"
+                if show_advanced
+                else advanced_help
+            ),
+        )
+        parser.add_argument(
+            "--gpu-pm-precise-top",
+            dest="gpu_pm_precise_top",
+            type=int,
+            default=None,
+            metavar="N",
+            help=(
+                "number of hot lines to range-profile with --gpu-pm-precise=hot "
+                "(default: 1)"
+                if show_advanced
+                else advanced_help
+            ),
         )
         parser.add_argument(
             "--memory",
@@ -728,7 +826,13 @@ class ScaleneParseArgs:
                     width=7,
                 )
                 tbl.add_column(
-                    Markdown("––––  \n_BW/F", style=ScaleneParseArgs.gpu_color),
+                    Markdown("–––––  \n_BW%", style=ScaleneParseArgs.gpu_color),
+                    style=ScaleneParseArgs.gpu_color,
+                    no_wrap=True,
+                    width=6,
+                )
+                tbl.add_column(
+                    Markdown("–––––  \n_FLOP%", style=ScaleneParseArgs.gpu_color),
                     style=ScaleneParseArgs.gpu_color,
                     no_wrap=True,
                     width=7,
@@ -1297,6 +1401,37 @@ examples:
             args.cpu = defaults.cpu
             args.gpu = defaults.gpu
             args.memory = defaults.memory
+
+        if getattr(args, "gpu_pm", None) is None:
+            args.gpu_pm = defaults.gpu_pm
+        if getattr(args, "gpu_pm_multipass", None) is None:
+            args.gpu_pm_multipass = defaults.gpu_pm_multipass
+        if getattr(args, "gpu_pm_metric", None) is None:
+            args.gpu_pm_metric = defaults.gpu_pm_metric
+        if getattr(args, "gpu_pm_precise", None) is None:
+            args.gpu_pm_precise = defaults.gpu_pm_precise
+        if getattr(args, "gpu_pm_precise_from_profile", None) is None:
+            args.gpu_pm_precise_from_profile = defaults.gpu_pm_precise_from_profile
+        if getattr(args, "gpu_pm_precise_top", None) is None:
+            args.gpu_pm_precise_top = defaults.gpu_pm_precise_top
+        if not args.gpu:
+            args.gpu_pm = False
+        if not args.gpu_pm:
+            args.gpu_pm_multipass = False
+            args.gpu_pm_precise = ""
+            args.gpu_pm_precise_from_profile = ""
+        from scalene.scalene_gpu_pm_precise import gpu_pm_precise_is_special
+
+        if args.gpu_pm_multipass:
+            args.gpu_pm = True
+            args.gpu_pm_precise = ""
+            args.gpu_pm_precise_from_profile = ""
+        if args.gpu_pm_precise and not gpu_pm_precise_is_special(args.gpu_pm_precise):
+            args.gpu_pm = True
+            args.gpu_pm_multipass = False
+        elif args.gpu_pm_precise and gpu_pm_precise_is_special(args.gpu_pm_precise):
+            args.gpu_pm = True
+            args.gpu_pm_multipass = False
 
         args.cpu = True  # Always true
 

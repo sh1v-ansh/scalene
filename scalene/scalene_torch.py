@@ -21,6 +21,9 @@ _torch_available = False
 _cuda_available = False
 _mps_available = False
 _torch: Any = None
+# When Scalene's native CUPTI backend is active, disable torch.profiler CUDA
+# activity — Kineto also uses cuptiProfilerInitialize and blocks PM Sampling.
+_cupti_gpu_profiling_active = False
 try:
     import torch
 
@@ -47,6 +50,16 @@ def is_cuda_available() -> bool:
 def is_mps_available() -> bool:
     """Check if MPS (Apple Silicon GPU) is available for GPU profiling."""
     return _mps_available
+
+
+def set_cupti_gpu_profiling_active(active: bool) -> None:
+    """Tell TorchProfiler to skip CUDA activity (Scalene CUPTI owns GPU PM)."""
+    global _cupti_gpu_profiling_active
+    _cupti_gpu_profiling_active = active
+
+
+def cupti_gpu_profiling_active() -> bool:
+    return _cupti_gpu_profiling_active
 
 
 class TorchProfiler(ScaleneLibraryProfiler):
@@ -131,8 +144,8 @@ class TorchProfiler(ScaleneLibraryProfiler):
             # Build list of activities to profile
             self._activities = [_torch.profiler.ProfilerActivity.CPU]
 
-            # Add CUDA activity if available
-            if _cuda_available:
+            # Add CUDA activity if available and Scalene CUPTI is not profiling GPU.
+            if _cuda_available and not _cupti_gpu_profiling_active:
                 self._activities.append(_torch.profiler.ProfilerActivity.CUDA)
                 self._gpu_enabled = True
 

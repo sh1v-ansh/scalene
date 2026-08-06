@@ -21,7 +21,11 @@ from pydantic import (
     model_validator,
 )
 
-from scalene.scalene_gpu_bottleneck import profile_has_cupti_gpu_data
+from scalene.scalene_gpu_bottleneck import (
+    line_gpu_counter_precision,
+    profile_has_cupti_gpu_data,
+    profile_has_cupti_pm_data,
+)
 from scalene.scalene_analysis import ScaleneAnalysis
 from scalene.scalene_leak_analysis import ScaleneLeakAnalysis
 from scalene.scalene_statistics import (
@@ -34,6 +38,7 @@ from scalene.scalene_statistics import (
     PyFrameKey,
     ScaleneStatistics,
     StackStats,
+    gpu_stat_filename,
 )
 from scalene.scalene_utility import _main_thread_id
 
@@ -321,9 +326,18 @@ class FunctionDetail(BaseModel):
     is_coroutine: StrictBool = False
     n_gpu_kernel_time_sec: NonNegativeFloat = 0
     n_gpu_arithmetic_intensity: NonNegativeFloat = 0
+    n_gpu_ai_source: str = ""
     n_gpu_dram_bw_pct: float = Field(0, ge=0, le=100)
     n_gpu_flops_pct: float = Field(0, ge=0, le=100)
+    n_gpu_tensor_core_pct: float = Field(0, ge=0, le=100)
+    n_gpu_tensor_core_underutilized: bool = False
+    n_gpu_dram_bytes: NonNegativeFloat = 0
+    n_gpu_dram_bytes_per_replay: NonNegativeFloat = 0
+    n_gpu_dram_bytes_estimated: bool = False
+    n_gpu_bytes_replay_count: NonNegativeInt = 0
+    n_gpu_range_replay_count: NonNegativeInt = 0
     gpu_bottleneck: str = ""
+    gpu_counter_precision: str = ""
 
     @model_validator(mode="after")
     def check_cpu_percentages(self) -> Any:
@@ -488,6 +502,13 @@ class ScaleneJSON:
         # Peak DRAM bandwidth (GB/s) for derived CUPTI BW % when PM pct counters
         # are unavailable on this GPU generation.
         self.peak_dram_gbps: float = 0.0
+        self.peak_fp32_flops_per_sec: float = 0.0
+
+        # CUPTI PM tier metadata (see CUPTI-GPU-Development.md §1.5).
+        self.gpu_pm_mode: str = ""
+        self.gpu_pm_enabled: bool = True
+        self.gpu_pm_multipass: bool = False
+        self.gpu_pm_precise: bool = False
 
     def compress_samples(self, samples: List[Any], max_footprint: float) -> Any:
         if len(samples) <= self.max_sparkline_samples:
@@ -551,9 +572,18 @@ class ScaleneJSON:
                 "memory_samples": [],
                 "n_gpu_kernel_time_sec": 0,
                 "n_gpu_arithmetic_intensity": 0,
+                "n_gpu_ai_source": "",
                 "n_gpu_dram_bw_pct": 0,
                 "n_gpu_flops_pct": 0,
+                "n_gpu_tensor_core_pct": 0,
+                "n_gpu_tensor_core_underutilized": False,
+                "n_gpu_dram_bytes": 0,
+                "n_gpu_dram_bytes_per_replay": 0,
+                "n_gpu_dram_bytes_estimated": False,
+                "n_gpu_bytes_replay_count": 0,
+                "n_gpu_range_replay_count": 0,
                 "gpu_bottleneck": "",
+                "gpu_counter_precision": "",
             }
 
         # Prepare output values.
@@ -649,24 +679,60 @@ class ScaleneJSON:
             torch_gpu_percent = (torch_gpu_time_sec / stats.elapsed_time) * 100
             n_gpu_percent = min(torch_gpu_percent, 100.0)
 
-        cupti_kernel_sec = stats.gpu_stats.gpu_kernel_time[fname][line_no]
+        gpu_fname = gpu_stat_filename(fname)
+        cupti_kernel_sec = stats.gpu_stats.gpu_kernel_time[gpu_fname][line_no]
         if stats.elapsed_time > 0 and cupti_kernel_sec > 0:
             cupti_gpu_percent = (cupti_kernel_sec / stats.elapsed_time) * 100
             n_gpu_percent = max(n_gpu_percent, min(cupti_gpu_percent, 100.0))
 
         n_gpu_arithmetic_intensity = 0.0
+        n_gpu_ai_source = ""
         n_gpu_dram_bw_pct = 0.0
         n_gpu_flops_pct = 0.0
+        n_gpu_tensor_core_pct = 0.0
+        n_gpu_tensor_core_underutilized = False
+        n_gpu_dram_bytes = 0.0
+        n_gpu_dram_bytes_per_replay = 0.0
+        n_gpu_dram_bytes_estimated = False
+        n_gpu_bytes_replay_count = 0
+        n_gpu_range_replay_count = 0
         gpu_bottleneck = ""
-        if cupti_kernel_sec > 0 or stats.gpu_stats.gpu_sync_count[fname][line_no] > 0:
-            n_gpu_arithmetic_intensity = stats.gpu_stats.arithmetic_intensity(
-                fname, line_no
+        if cupti_kernel_sec > 0 or stats.gpu_stats.gpu_sync_count[gpu_fname][line_no] > 0:
+            peak_dram = max(self.peak_dram_gbps, stats.gpu_stats.peak_dram_gbps)
+            n_gpu_arithmetic_intensity, n_gpu_ai_source = (
+                stats.gpu_stats.arithmetic_intensity_detail(gpu_fname, line_no)
             )
             n_gpu_dram_bw_pct = stats.gpu_stats.effective_dram_bw_pct(
-                fname, line_no, self.peak_dram_gbps
+                gpu_fname, line_no, peak_dram
             )
-            n_gpu_flops_pct = stats.gpu_stats.effective_flops_pct(fname, line_no)
-            gpu_bottleneck = stats.gpu_stats.classify_bottleneck(fname, line_no)
+            n_gpu_flops_pct = stats.gpu_stats.effective_flops_pct(gpu_fname, line_no)
+            n_gpu_tensor_core_pct = stats.gpu_stats.effective_tensor_core_pct(
+                gpu_fname, line_no
+            )
+            n_gpu_tensor_core_underutilized = stats.gpu_stats.tensor_core_underutilized(
+                gpu_fname, line_no
+            )
+            (
+                n_gpu_dram_bytes,
+                n_gpu_dram_bytes_per_replay,
+                n_gpu_bytes_replay_count,
+                n_gpu_dram_bytes_estimated,
+            ) = stats.gpu_stats.effective_dram_bytes_detail(
+                gpu_fname, line_no, peak_dram
+            )
+            n_gpu_range_replay_count = stats.gpu_stats.gpu_range_bytes_replay_count[
+                gpu_fname
+            ][line_no]
+            gpu_bottleneck = stats.gpu_stats.classify_bottleneck(gpu_fname, line_no)
+
+        gpu_counter_precision = line_gpu_counter_precision(
+            kernel_sec=cupti_kernel_sec,
+            has_pm_data=bool(
+                stats.gpu_stats.gpu_counter_kernel_count[gpu_fname][line_no]
+            ),
+            gpu_pm_mode=self.gpu_pm_mode,
+            ai_source=n_gpu_ai_source,
+        )
 
         n_copy_b = stats.memory_stats.memcpy_samples[fname][line_no]
         if stats.elapsed_time:
@@ -735,9 +801,18 @@ class ScaleneJSON:
             "is_coroutine": is_coroutine_fn,
             "n_gpu_kernel_time_sec": cupti_kernel_sec,
             "n_gpu_arithmetic_intensity": n_gpu_arithmetic_intensity,
+            "n_gpu_ai_source": n_gpu_ai_source,
             "n_gpu_dram_bw_pct": n_gpu_dram_bw_pct,
             "n_gpu_flops_pct": n_gpu_flops_pct,
+            "n_gpu_tensor_core_pct": n_gpu_tensor_core_pct,
+            "n_gpu_tensor_core_underutilized": n_gpu_tensor_core_underutilized,
+            "n_gpu_dram_bytes": n_gpu_dram_bytes,
+            "n_gpu_dram_bytes_per_replay": n_gpu_dram_bytes_per_replay,
+            "n_gpu_dram_bytes_estimated": n_gpu_dram_bytes_estimated,
+            "n_gpu_bytes_replay_count": n_gpu_bytes_replay_count,
+            "n_gpu_range_replay_count": n_gpu_range_replay_count,
             "gpu_bottleneck": gpu_bottleneck,
+            "gpu_counter_precision": gpu_counter_precision,
         }
         try:
             FunctionDetail(**payload)
@@ -1175,6 +1250,23 @@ class ScaleneJSON:
             "gpu": self.gpu,
             "gpu_device": self.gpu_device,
             "cupti_gpu": profile_has_cupti_gpu_data(stats.gpu_stats.gpu_kernel_time),
+            "cupti_pm_sampling": (
+                profile_has_cupti_pm_data(stats.gpu_stats.gpu_counter_kernel_count)
+                and self.gpu_pm_mode != "range"
+            ),
+            "cupti_range_profiling": (
+                self.gpu_pm_precise
+                and profile_has_cupti_pm_data(stats.gpu_stats.gpu_counter_kernel_count)
+            ),
+            "gpu_pm_mode": (
+                self.gpu_pm_mode
+                if profile_has_cupti_gpu_data(stats.gpu_stats.gpu_kernel_time)
+                else ""
+            ),
+            "peak_dram_gbps": self.peak_dram_gbps or stats.gpu_stats.peak_dram_gbps,
+            "peak_fp32_flops_per_sec": (
+                self.peak_fp32_flops_per_sec or stats.gpu_stats.peak_fp32_flops_per_sec
+            ),
             "memory": profile_memory,
             "async_profile": profile_async,
             "samples": compressed_footprint_samples if profile_memory else [],

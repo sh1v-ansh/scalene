@@ -70,6 +70,7 @@ python3 -m pytest tests/test_coverup_83.py -v
 - **`scalene_apple_gpu.py`** - Apple GPU profiling (Metal)
 - **`scalene_accelerator.py`** - Generic accelerator interface
 - **`scalene_neuron.py`** - AWS Neuron support
+- **CUPTI fine-grained profiling** (Volta+, NVIDIA only) — line-level kernel time, PM Sampling counters (BW%/FLOP%/AI), hybrid `sass_static` AI on GEMM, forward suppression on multi-kernel lines. See [`CUPTI-GPU-Development.md`](CUPTI-GPU-Development.md) (agent handoff) and [`docs/gpu-profiling.md`](docs/gpu-profiling.md) (user guide). Validate: `test/compare_three_tiers.ps1 -Quick`.
 
 ### Memory Profiling
 

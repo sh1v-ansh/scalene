@@ -17,6 +17,8 @@ declare const globalThis: {
   profile: {
     gpu: boolean;
     cupti_gpu?: boolean;
+    cupti_pm_sampling?: boolean;
+    gpu_pm_mode?: string;
     files: Record<string, {
       lines: LineData[];
       imports: string[];
@@ -41,6 +43,7 @@ interface LineData {
   n_gpu_dram_bw_pct?: number;
   n_gpu_flops_pct?: number;
   gpu_bottleneck?: string;
+  gpu_counter_precision?: string;
   start_region_line: number;
   end_region_line: number;
 }
@@ -167,6 +170,25 @@ function generateScaleneOptimizedCodeRequest(
       `- GPU percent utilization: ${line.n_gpu_percent.toFixed(2)}%\n`
     );
     if (globalThis.profile?.cupti_gpu) {
+      const pmMode = globalThis.profile.gpu_pm_mode || "sampled";
+      if (pmMode === "off") {
+        promptParts.push(
+          "- GPU PM counters were disabled (--no-gpu-pm); only kernel time is reliable.\n"
+        );
+      } else if (pmMode === "multipass") {
+        promptParts.push(
+          "- GPU counter mode: multi-pass sampled PM (rotated metric configs; approximate).\n"
+        );
+      } else {
+        promptParts.push(
+          `- GPU counter mode: ${pmMode} (approximate per-line PM; not Nsight-grade).\n`
+        );
+      }
+      if (line.gpu_counter_precision === "sampled") {
+        promptParts.push(
+          "- Line-level GPU counters are sampled/approximate; treat BW%/FLOP% as directional hints.\n"
+        );
+      }
       for (const insight of cuptiOptimizationInsights(line)) {
         promptParts.push(insight);
       }

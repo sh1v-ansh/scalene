@@ -239,7 +239,21 @@ Use `scalene view --standalone` to generate a completely self-contained HTML fil
 
 ### GPU profiling
 
-- Scalene reports **GPU time** (currently limited to NVIDIA-based systems).
+Scalene reports **GPU time and memory** on NVIDIA systems (Volta+, compute capability ≥ 7.0)
+with optional **line-level kernel time** and hardware counter hints (DRAM bandwidth %,
+compute throughput %, arithmetic intensity) via CUPTI.
+
+| Command | What you get |
+|---------|----------------|
+| `scalene run --gpu` | Kernel ms always; sampled PM counters when privileged |
+| `scalene run --gpu --no-gpu-pm` | Kernel ms only (no admin on Windows) |
+| `scalene run --gpu --gpu-pm-multipass` | Full BW%/FLOP%; **GEMM:** hybrid `sass_static` AI + bytes (~±5% vs Nsight) |
+| `scalene run --gpu --gpu-pm-precise=file:line` | **Exact** bytes+inst counters on named lines (range mode) |
+| `scalene run --gpu --gpu-pm-precise=auto` | Multipass discovery, then exact counters on hottest line |
+
+On Windows, run from an **Administrator** shell for BW%/FLOP%/AI columns. In the GUI, range-targeted lines show **†** (exact AI) and an amber row highlight; multipass AI shows **~** (estimated).
+
+See **[docs/gpu-profiling.md](docs/gpu-profiling.md)** for tier details, three-tier Nsight validation, forward-model guidance, and troubleshooting. Agent handoff: **[CUPTI-GPU-Development.md](CUPTI-GPU-Development.md)**.
 
 ### Memory profiling
 

@@ -1,0 +1,60 @@
+name: gpu-cupti
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "scalene/scalene_cupti*"
+      - "scalene/scalene_gpu_bottleneck.py"
+      - "scalene/scalene_statistics.py"
+      - "scalene/scalene_profiler.py"
+      - "scalene/scalene_torch.py"
+      - "scalene/scalene_library_registry.py"
+      - "tests/test_cupti*.py"
+      - "tests/test_scalene_cupti.py"
+      - "tests/test_scalene_gpu_bottleneck.py"
+      - "tests/test_scalene_json_cupti.py"
+      - "tests/test_library_registry_cupti.py"
+      - "test/cupti_*.py"
+      - "setup.py"
+
+concurrency:
+  group: gpu-cupti-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gpu-cupti-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pytest pytest-asyncio hypothesis torch
+
+      - name: Build scalene with CUPTI backend
+        run: pip install -e .
+
+      - name: CUPTI unit tests (no GPU required)
+        run: |
+          python -m pytest tests/test_scalene_cupti.py tests/test_scalene_gpu_bottleneck.py tests/test_scalene_json_cupti.py tests/test_library_registry_cupti.py -q
+
+      - name: GPU integration tests (skip without CUDA)
+        run: python -m pytest tests/test_cupti_backend_gpu.py tests/test_cupti_overhead_ci.py -m gpu -q
+        continue-on-error: true
+
+      - name: PM attach assertion (privileged runners only)
+        if: env.SCALENE_GPU_PM_TEST == '1'
+        run: python -m pytest tests/test_cupti_backend_gpu.py::TestCuptiWindowsSafety::test_cupti_pm_sampling_when_pm_test_env -q

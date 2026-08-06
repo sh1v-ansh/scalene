@@ -19,6 +19,7 @@
 #include <cupti_callbacks.h>
 
 #include "scalene_cupti_pm_sampling.hpp"
+#include "scalene_cupti_range.hpp"
 
 #include <frameobject.h>
 
@@ -46,11 +47,19 @@ struct CompletedKernel {
   uint64_t start_ns;
   uint64_t end_ns;
   uint64_t duration_ns;
+  std::string name;
+  uint32_t grid_x = 0;
+  uint32_t grid_y = 0;
+  uint32_t grid_z = 0;
+  uint32_t block_x = 0;
+  uint32_t block_y = 0;
+  uint32_t block_z = 0;
   std::unordered_map<std::string, double> counters;
 };
 
 std::atomic<bool> g_profiling{false};
 std::atomic<bool> g_initialized{false};
+std::atomic<bool> g_pm_enabled{true};
 
 CUpti_SubscriberHandle g_subscriber = nullptr;
 uint8_t *g_activity_buffer = nullptr;
@@ -63,6 +72,14 @@ std::vector<CompletedKernel> g_completed_kernels;
 
 std::mutex g_sync_mutex;
 std::vector<SourceLine> g_sync_events;
+
+// CUDA device index seen on recent kernel activity (for PM start/rotate).
+static std::atomic<int> g_tracked_pm_device{-1};
+
+static int pm_device_index() {
+  const int device = g_tracked_pm_device.load();
+  return device >= 0 ? device : 0;
+}
 
 // ---------------------------------------------------------------------------
 // Python line attribution
@@ -322,21 +339,57 @@ static bool is_device_sync_callback(const char *function_name) {
 // ---------------------------------------------------------------------------
 
 static void attach_pm_counters(CompletedKernel &kernel) {
-  if (!scalene_cupti_pm::is_active() || kernel.start_ns >= kernel.end_ns) {
+  if (kernel.start_ns >= kernel.end_ns) {
     return;
   }
-  scalene_cupti_pm::counters_for_window(kernel.start_ns, kernel.end_ns,
-                                        kernel.counters);
+  if (scalene_cupti_pm::pm_mode() == scalene_cupti_pm::PmMode::RANGE) {
+    scalene_cupti_range::attach_counters(kernel.filename, kernel.lineno,
+                                         kernel.start_ns, kernel.counters);
+    return;
+  }
+  if (!scalene_cupti_pm::is_active() && !scalene_cupti_pm::has_pm_samples()) {
+    return;
+  }
+  scalene_cupti_pm::note_activity_timestamp(kernel.start_ns);
+  scalene_cupti_pm::note_activity_timestamp(kernel.end_ns);
+  std::unordered_map<std::string, double> window;
+  scalene_cupti_pm::counters_for_window(kernel.start_ns, kernel.end_ns, window);
+  for (const auto &entry : window) {
+    if (entry.second > 0.0) {
+      kernel.counters[entry.first] = entry.second;
+    }
+  }
 }
 
 static void attach_pm_counters_to_pending() {
-  if (!scalene_cupti_pm::is_active()) {
+  if (scalene_cupti_pm::pm_mode() == scalene_cupti_pm::PmMode::RANGE) {
+    if (scalene_cupti_range::is_active()) {
+      scalene_cupti_range::on_sync(pm_device_index());
+    }
+    scalene_cupti_range::begin_attach_batch();
+    std::lock_guard<std::mutex> lock(g_completed_mutex);
+    for (CompletedKernel &kernel : g_completed_kernels) {
+      if (!kernel.counters.empty()) {
+        continue;
+      }
+      attach_pm_counters(kernel);
+    }
+    scalene_cupti_range::end_attach_batch();
     return;
   }
-  scalene_cupti_pm::flush();
+  if (!scalene_cupti_pm::is_active() && !scalene_cupti_pm::has_pm_samples()) {
+    return;
+  }
+  if (scalene_cupti_pm::is_active()) {
+    scalene_cupti_pm::flush();
+  }
   std::lock_guard<std::mutex> lock(g_completed_mutex);
+  if (g_completed_kernels.empty()) {
+    return;
+  }
   for (CompletedKernel &kernel : g_completed_kernels) {
-    kernel.counters.clear();
+    // Multi-pass: merge metrics from each PM pass; do not clear prior slots.
+    scalene_cupti_pm::prepare_calibration_anchor(kernel.start_ns);
     attach_pm_counters(kernel);
   }
 }
@@ -361,9 +414,25 @@ static void handle_kernel_activity(CUpti_Activity *record) {
   completed.filename = std::move(line.filename);
   completed.lineno = line.lineno;
   completed.device_id = static_cast<int>(kernel->deviceId);
+  g_tracked_pm_device.store(completed.device_id);
   completed.start_ns = kernel->start;
   completed.end_ns = kernel->end;
   completed.duration_ns = kernel->end - kernel->start;
+  if (kernel->name != nullptr && kernel->name[0] != '\0') {
+    completed.name = kernel->name;
+  }
+  completed.grid_x = kernel->gridX;
+  completed.grid_y = kernel->gridY;
+  completed.grid_z = kernel->gridZ;
+  completed.block_x = kernel->blockX;
+  completed.block_y = kernel->blockY;
+  completed.block_z = kernel->blockZ;
+
+  if (scalene_cupti_pm::is_active()) {
+    scalene_cupti_pm::note_activity_timestamp(kernel->start);
+    scalene_cupti_pm::note_activity_timestamp(kernel->end);
+    scalene_cupti_pm::prepare_calibration_anchor(kernel->start);
+  }
 
   std::lock_guard<std::mutex> lock(g_completed_mutex);
   g_completed_kernels.push_back(std::move(completed));
@@ -422,13 +491,26 @@ static void CUPTIAPI api_callback(void * /*userdata*/,
   }
 
   if (cb_info->callbackSite == CUPTI_API_ENTER) {
-    if (is_launch && !scalene_cupti_pm::is_active()) {
-      static std::atomic<bool> pm_start_attempted{false};
-      if (!pm_start_attempted.exchange(true)) {
-        scalene_cupti_pm::start(0);
+    SourceLine launch_line = current_python_line();
+    if (is_launch && g_pm_enabled.load()) {
+      const bool range_mode =
+          scalene_cupti_pm::pm_mode() == scalene_cupti_pm::PmMode::RANGE;
+      if (range_mode &&
+          scalene_cupti_range::line_is_targeted(launch_line.filename,
+                                                launch_line.lineno)) {
+        scalene_cupti_range::note_pending_kernel(launch_line.filename,
+                                                 launch_line.lineno);
+        scalene_cupti_range::on_target_launch(pm_device_index());
+      } else if (!range_mode && !scalene_cupti_pm::is_active() &&
+                 !scalene_cupti_pm::start_failed()) {
+        const bool multipass =
+            scalene_cupti_pm::pm_mode() == scalene_cupti_pm::PmMode::MULTIPASS;
+        if (!multipass || !scalene_cupti_pm::multipass_session_active()) {
+          scalene_cupti_pm::start(pm_device_index());
+        }
       }
     }
-    stash_line_for_callback(cb_info, current_python_line());
+    stash_line_for_callback(cb_info, std::move(launch_line));
     return;
   }
   if (cb_info->callbackSite != CUPTI_API_EXIT) {
@@ -440,11 +522,16 @@ static void CUPTIAPI api_callback(void * /*userdata*/,
     store_launch_attribution(cb_info->correlationId, std::move(line));
   } else {
     record_sync_event(std::move(line));
-    // Sync returns after pending kernels finish; flush PM then Activity so drain
-    // can attach counters to kernels still in the completion queue.
+    // Sync returns after pending kernels finish; flush Activity, attach PM to
+    // completed kernels, then rotate so each archived pass has activity bounds
+    // and a calibrated timestamp offset (Windows relies on this path).
     if (g_initialized.load()) {
       scalene_cupti_pm::flush();
       cuptiActivityFlushAll(0);
+      attach_pm_counters_to_pending();
+      if (scalene_cupti_pm::pm_mode() != scalene_cupti_pm::PmMode::RANGE) {
+        scalene_cupti_pm::maybe_rotate_multipass(pm_device_index());
+      }
     }
   }
 }
@@ -524,6 +611,7 @@ static PyObject *cupti_stop(PyObject * /*self*/, PyObject * /*args*/) {
   // rely on this final flush (see test/cupti_smoke.py).
   scalene_cupti_pm::flush();
   cuptiActivityFlushAll(0);
+  attach_pm_counters_to_pending();
 
   g_profiling.store(false);
 
@@ -534,8 +622,11 @@ static PyObject *cupti_stop(PyObject * /*self*/, PyObject * /*args*/) {
   }
 
   cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
-  attach_pm_counters_to_pending();
-  scalene_cupti_pm::stop();
+  if (scalene_cupti_pm::pm_mode() == scalene_cupti_pm::PmMode::RANGE) {
+    scalene_cupti_range::stop();
+  } else {
+    scalene_cupti_pm::stop();
+  }
 
   {
     std::lock_guard<std::mutex> lock(g_correlation_mutex);
@@ -555,18 +646,13 @@ static PyObject *cupti_flush(PyObject * /*self*/, PyObject * /*args*/) {
   Py_RETURN_NONE;
 }
 
-static PyObject *make_kernel_tuple(const CompletedKernel &kernel) {
-  if (kernel.counters.empty()) {
-    return Py_BuildValue("(s,i,i,K)", kernel.filename.c_str(), kernel.lineno,
-                         kernel.device_id,
-                         static_cast<unsigned long long>(kernel.duration_ns));
-  }
-
+static PyObject *make_counter_dict(
+    const std::unordered_map<std::string, double> &counters) {
   PyObject *counter_dict = PyDict_New();
   if (counter_dict == nullptr) {
     return nullptr;
   }
-  for (const auto &entry : kernel.counters) {
+  for (const auto &entry : counters) {
     PyObject *value = PyFloat_FromDouble(entry.second);
     if (value == nullptr ||
         PyDict_SetItemString(counter_dict, entry.first.c_str(), value) < 0) {
@@ -576,21 +662,125 @@ static PyObject *make_kernel_tuple(const CompletedKernel &kernel) {
     }
     Py_DECREF(value);
   }
+  return counter_dict;
+}
 
+static PyObject *make_kernel_meta_dict(const CompletedKernel &kernel) {
+  PyObject *meta = PyDict_New();
+  if (meta == nullptr) {
+    return nullptr;
+  }
+  if (!kernel.name.empty()) {
+    if (PyDict_SetItemString(meta, "name", PyUnicode_FromString(kernel.name.c_str())) <
+        0) {
+      Py_DECREF(meta);
+      return nullptr;
+    }
+  }
+  PyObject *grid = Py_BuildValue("(iii)", static_cast<int>(kernel.grid_x),
+                                 static_cast<int>(kernel.grid_y),
+                                 static_cast<int>(kernel.grid_z));
+  PyObject *block = Py_BuildValue("(iii)", static_cast<int>(kernel.block_x),
+                                  static_cast<int>(kernel.block_y),
+                                  static_cast<int>(kernel.block_z));
+  if (grid == nullptr || block == nullptr) {
+    Py_XDECREF(grid);
+    Py_XDECREF(block);
+    Py_DECREF(meta);
+    return nullptr;
+  }
+  if (PyDict_SetItemString(meta, "grid", grid) < 0 ||
+      PyDict_SetItemString(meta, "block", block) < 0) {
+    Py_DECREF(grid);
+    Py_DECREF(block);
+    Py_DECREF(meta);
+    return nullptr;
+  }
+  Py_DECREF(grid);
+  Py_DECREF(block);
+  return meta;
+}
+
+static PyObject *make_kernel_tuple(const CompletedKernel &kernel) {
+  PyObject *counter_dict = make_counter_dict(kernel.counters);
+  if (counter_dict == nullptr) {
+    return nullptr;
+  }
+  PyObject *meta = make_kernel_meta_dict(kernel);
+  if (meta == nullptr) {
+    Py_DECREF(counter_dict);
+    return nullptr;
+  }
   PyObject *tuple = Py_BuildValue(
-      "(s,i,i,KO)", kernel.filename.c_str(), kernel.lineno, kernel.device_id,
-      static_cast<unsigned long long>(kernel.duration_ns), counter_dict);
+      "(s,i,i,KKKOO)", kernel.filename.c_str(), kernel.lineno, kernel.device_id,
+      static_cast<unsigned long long>(kernel.duration_ns),
+      static_cast<unsigned long long>(kernel.start_ns),
+      static_cast<unsigned long long>(kernel.end_ns), counter_dict, meta);
   Py_DECREF(counter_dict);
+  Py_DECREF(meta);
   return tuple;
 }
 
-static PyObject *cupti_drain(PyObject * /*self*/, PyObject * /*args*/) {
+static PyObject *cupti_query_pm_window(PyObject * /*self*/, PyObject *args) {
+  unsigned long long start_ns = 0;
+  unsigned long long end_ns = 0;
+  if (!PyArg_ParseTuple(args, "KK", &start_ns, &end_ns)) {
+    return nullptr;
+  }
+  if (start_ns >= end_ns) {
+    return PyDict_New();
+  }
+  if (scalene_cupti_pm::is_active()) {
+    scalene_cupti_pm::flush();
+  } else if (!scalene_cupti_pm::has_pm_samples()) {
+    return PyDict_New();
+  }
+  std::unordered_map<std::string, double> counters;
+  scalene_cupti_pm::prepare_calibration_anchor(start_ns);
+  scalene_cupti_pm::counters_for_window(start_ns, end_ns, counters);
+  return make_counter_dict(counters);
+}
+
+static bool hold_kernel_pending_counters(const CompletedKernel &kernel) {
+  if (scalene_cupti_pm::pm_mode() == scalene_cupti_pm::PmMode::RANGE) {
+    return scalene_cupti_range::line_is_targeted(kernel.filename, kernel.lineno);
+  }
+  return true;
+}
+
+static PyObject *cupti_drain(PyObject * /*self*/, PyObject *args) {
+  int force = 0;
+  if (!PyArg_ParseTuple(args, "|p", &force)) {
+    return nullptr;
+  }
+
   attach_pm_counters_to_pending();
 
   std::vector<CompletedKernel> local;
   {
     std::lock_guard<std::mutex> lock(g_completed_mutex);
-    local.swap(g_completed_kernels);
+    // While profiling, PM samples arrive asynchronously after a kernel
+    // finishes. Draining kernels before counters attach would record them
+    // without PM data forever (see test/cupti_pm_diag.py vs cupti_bench.py).
+    const bool hold_empty =
+        !force && g_profiling.load() &&
+        !(scalene_cupti_pm::pm_mode() == scalene_cupti_pm::PmMode::RANGE
+              ? scalene_cupti_range::start_failed()
+              : scalene_cupti_pm::start_failed());
+    if (!hold_empty) {
+      local.swap(g_completed_kernels);
+    } else {
+      std::vector<CompletedKernel> remaining;
+      remaining.reserve(g_completed_kernels.size());
+      for (CompletedKernel &kernel : g_completed_kernels) {
+        if (kernel.counters.empty() && hold_kernel_pending_counters(kernel)) {
+          remaining.push_back(std::move(kernel));
+        } else {
+          local.push_back(std::move(kernel));
+        }
+      }
+      g_completed_kernels = std::move(remaining);
+    }
   }
 
   PyObject *result = PyList_New(static_cast<Py_ssize_t>(local.size()));
@@ -649,21 +839,193 @@ static PyObject *cupti_is_available(PyObject * /*self*/, PyObject * /*args*/) {
   Py_RETURN_TRUE;
 }
 
+static PyObject *cupti_set_pm_enabled(PyObject * /*self*/, PyObject *args) {
+  int enabled = 0;
+  if (!PyArg_ParseTuple(args, "p", &enabled)) {
+    return nullptr;
+  }
+  g_pm_enabled.store(enabled != 0);
+  Py_RETURN_NONE;
+}
+
+static PyObject *cupti_set_pm_mode(PyObject * /*self*/, PyObject *args) {
+  int mode = 0;
+  if (!PyArg_ParseTuple(args, "i", &mode)) {
+    return nullptr;
+  }
+  scalene_cupti_pm::PmMode pm_mode = scalene_cupti_pm::PmMode::SAMPLED;
+  if (mode == 1) {
+    pm_mode = scalene_cupti_pm::PmMode::MULTIPASS;
+  } else if (mode == 2) {
+    pm_mode = scalene_cupti_pm::PmMode::RANGE;
+  }
+  scalene_cupti_pm::set_pm_mode(pm_mode);
+  Py_RETURN_NONE;
+}
+
+static PyObject *cupti_set_range_targets(PyObject * /*self*/, PyObject *args) {
+  PyObject *seq = nullptr;
+  if (!PyArg_ParseTuple(args, "O!", &PyList_Type, &seq)) {
+    return nullptr;
+  }
+  std::vector<std::pair<std::string, int>> targets;
+  const Py_ssize_t n = PyList_GET_SIZE(seq);
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    PyObject *item = PyList_GET_ITEM(seq, i);
+    if (!PyTuple_Check(item) || PyTuple_GET_SIZE(item) != 2) {
+      continue;
+    }
+    PyObject *path_obj = PyTuple_GET_ITEM(item, 0);
+    PyObject *line_obj = PyTuple_GET_ITEM(item, 1);
+    if (!PyUnicode_Check(path_obj) || !PyLong_Check(line_obj)) {
+      continue;
+    }
+    Py_ssize_t len = 0;
+    const char *path = PyUnicode_AsUTF8AndSize(path_obj, &len);
+    if (path == nullptr) {
+      continue;
+    }
+    targets.emplace_back(std::string(path, static_cast<size_t>(len)),
+                         static_cast<int>(PyLong_AsLong(line_obj)));
+  }
+  scalene_cupti_range::set_targets(targets);
+  Py_RETURN_NONE;
+}
+
+static PyObject *cupti_set_preferred_pm_slot(PyObject * /*self*/, PyObject *args) {
+  int slot = -1;
+  if (!PyArg_ParseTuple(args, "i", &slot)) {
+    return nullptr;
+  }
+  scalene_cupti_pm::set_preferred_slot(slot);
+  Py_RETURN_NONE;
+}
+
+static PyObject *cupti_maybe_rotate_pm_pass(PyObject * /*self*/, PyObject *args) {
+  int device = -1;
+  if (!PyArg_ParseTuple(args, "|i", &device)) {
+    return nullptr;
+  }
+  if (device < 0) {
+    device = pm_device_index();
+  }
+  scalene_cupti_pm::maybe_rotate_multipass(device);
+  Py_RETURN_NONE;
+}
+
+static PyObject *cupti_primary_device(PyObject * /*self*/, PyObject * /*args*/) {
+  return PyLong_FromLong(pm_device_index());
+}
+
+static PyObject *cupti_finalize_multipass(PyObject * /*self*/, PyObject * /*args*/) {
+  scalene_cupti_pm::finalize_multipass();
+  Py_RETURN_NONE;
+}
+
+static PyObject *cupti_drain_range_merged(PyObject * /*self*/, PyObject * /*args*/) {
+  if (scalene_cupti_pm::pm_mode() != scalene_cupti_pm::PmMode::RANGE) {
+    return PyList_New(0);
+  }
+  const std::vector<scalene_cupti_range::RangeLineCounters> rows =
+      scalene_cupti_range::export_merged_line_counters();
+  PyObject *list = PyList_New(static_cast<Py_ssize_t>(rows.size()));
+  if (list == nullptr) {
+    return nullptr;
+  }
+  for (Py_ssize_t i = 0; i < static_cast<Py_ssize_t>(rows.size()); ++i) {
+    const scalene_cupti_range::RangeLineCounters &row = rows[static_cast<size_t>(i)];
+    PyObject *counter_dict = PyDict_New();
+    if (counter_dict == nullptr) {
+      Py_DECREF(list);
+      return nullptr;
+    }
+    for (const auto &entry : row.counters) {
+      PyObject *key = PyUnicode_FromString(entry.first.c_str());
+      PyObject *val = PyFloat_FromDouble(entry.second);
+      if (key == nullptr || val == nullptr) {
+        Py_XDECREF(key);
+        Py_XDECREF(val);
+        Py_DECREF(counter_dict);
+        Py_DECREF(list);
+        return nullptr;
+      }
+      if (PyDict_SetItem(counter_dict, key, val) != 0) {
+        Py_DECREF(key);
+        Py_DECREF(val);
+        Py_DECREF(counter_dict);
+        Py_DECREF(list);
+        return nullptr;
+      }
+      Py_DECREF(key);
+      Py_DECREF(val);
+    }
+    PyObject *meta = PyDict_New();
+    if (meta == nullptr) {
+      Py_DECREF(counter_dict);
+      Py_DECREF(list);
+      return nullptr;
+    }
+    PyObject *bytes_replay = PyLong_FromSize_t(row.bytes_replay_count);
+    PyObject *inst_replay = PyLong_FromSize_t(row.inst_replay_count);
+    if (bytes_replay == nullptr || inst_replay == nullptr ||
+        PyDict_SetItemString(meta, "bytes_replay_count", bytes_replay) < 0 ||
+        PyDict_SetItemString(meta, "inst_replay_count", inst_replay) < 0) {
+      Py_XDECREF(bytes_replay);
+      Py_XDECREF(inst_replay);
+      Py_DECREF(meta);
+      Py_DECREF(counter_dict);
+      Py_DECREF(list);
+      return nullptr;
+    }
+    Py_DECREF(bytes_replay);
+    Py_DECREF(inst_replay);
+    PyObject *tuple = Py_BuildValue("siOO", row.filename.c_str(), row.lineno,
+                                    counter_dict, meta);
+    Py_DECREF(counter_dict);
+    Py_DECREF(meta);
+    if (tuple == nullptr) {
+      Py_DECREF(list);
+      return nullptr;
+    }
+    PyList_SET_ITEM(list, i, tuple);
+  }
+  return list;
+}
+
 static PyMethodDef ScaleneCuptiMethods[] = {
     {"version", cupti_version, METH_NOARGS,
      "Return the linked CUPTI version (0 on failure)."},
     {"is_available", cupti_is_available, METH_NOARGS,
      "Return True if the CUPTI backend compiled and linked successfully."},
+    {"set_pm_enabled", cupti_set_pm_enabled, METH_VARARGS,
+     "Enable or disable lazy PM Sampling startup (Activity API unaffected)."},
+    {"set_pm_mode", cupti_set_pm_mode, METH_VARARGS,
+     "Set PM mode: 0=sampled, 1=multipass, 2=range (precise)."},
+    {"set_range_targets", cupti_set_range_targets, METH_VARARGS,
+     "Set [(filename, lineno), ...] for range profiling."},
+    {"set_preferred_pm_slot", cupti_set_preferred_pm_slot, METH_VARARGS,
+     "Prefer a single metric slot index for sampled mode (-1=auto)."},
+    {"maybe_rotate_pm_pass", cupti_maybe_rotate_pm_pass, METH_VARARGS,
+     "Rotate multi-pass PM if the interval elapsed."},
+    {"primary_device", cupti_primary_device, METH_NOARGS,
+     "Return CUDA device index from recent kernel activity (default 0)."},
+    {"finalize_multipass", cupti_finalize_multipass, METH_NOARGS,
+     "Archive the final multi-pass PM samples before profile stop."},
+    {"drain_range_merged", cupti_drain_range_merged, METH_NOARGS,
+     "Return [(filename, lineno, counters_dict), ...] for range mode targets."},
     {"start", cupti_start, METH_NOARGS,
      "Subscribe to CUPTI callbacks and enable kernel activity collection."},
     {"stop", cupti_stop, METH_NOARGS,
      "Stop CUPTI profiling and release subscriptions."},
     {"flush", cupti_flush, METH_NOARGS,
      "Flush pending CUPTI activity records into the completion buffer."},
-    {"drain", cupti_drain, METH_NOARGS,
-     "Return and clear completed kernel records as Python tuples."},
+    {"drain", cupti_drain, METH_VARARGS,
+     "Return and clear completed kernel records as Python tuples. "
+     "Optional force=True drains all pending kernels (used at profile stop)."},
     {"drain_sync_events", cupti_drain_sync_events, METH_NOARGS,
      "Return and clear cudaDeviceSynchronize attribution records."},
+    {"query_pm_window", cupti_query_pm_window, METH_VARARGS,
+     "Return PM counter dict for an Activity timestamp window [start_ns, end_ns]."},
     {nullptr, nullptr, 0, nullptr},
 };
 

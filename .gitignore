@@ -195,3 +195,17 @@ scalene/scalene-gui/*.js.map
 /test-*.json
 /test-*.py
 /test_*.py
+
+/cupti-*.json
+/range*.json
+/explore.json
+/hot-precise.json
+/auto-precise.json
+/mp-quiet.json
+/no-pm.json
+/overhead-*.json
+/sp-*.json
+/crash-test.json
+/x.json
+/pm_err.txt
+/scalene1-*

@@ -49,6 +49,13 @@
       .table-condensed>thead>tr>th, .table-condensed>tbody>tr>th, .table-condensed>tfoot>tr>th, .table-condensed>thead>tr>td, .table-condensed>tbody>tr>td, .table-condensed>tfoot>tr>td{
 	  padding: 1px; border-spacing: 0px; border:none;
       }
+    /* Range-mode exact counter target lines (--gpu-pm-precise). */
+    tr.gpu-exact-counter-row > td {
+      background-color: #fff8e6;
+    }
+    tr.gpu-exact-counter-row > td:last-child {
+      box-shadow: inset 3px 0 0 #d4a017;
+    }
     form label:hover, form button:hover {
       background-color: black;
       color: white;

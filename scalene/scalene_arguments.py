@@ -9,6 +9,12 @@ from typing_extensions import Unpack
 class ScaleneArgumentsDict(TypedDict, total=False):
     cpu: bool
     gpu: bool
+    gpu_pm: bool
+    gpu_pm_multipass: bool
+    gpu_pm_metric: str
+    gpu_pm_precise: str
+    gpu_pm_precise_from_profile: str
+    gpu_pm_precise_top: int
     memory: bool
     # collect stack traces?
     stacks: bool
@@ -59,6 +65,12 @@ def _set_defaults() -> ScaleneArgumentsDict:
     return {
         "cpu": True,
         "gpu": True,
+        "gpu_pm": True,
+        "gpu_pm_multipass": False,
+        "gpu_pm_metric": "",
+        "gpu_pm_precise": "",
+        "gpu_pm_precise_from_profile": "",
+        "gpu_pm_precise_top": 1,
         "memory": True,
         "stacks": True,
         "cpu_percent_threshold": 1,

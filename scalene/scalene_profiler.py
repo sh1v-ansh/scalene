@@ -63,6 +63,7 @@ from typing import (
     Any,
     Callable,
     Generator,
+    Optional,
     cast,
 )
 
@@ -896,7 +897,7 @@ class Scalene:
 
             # Collect any GPU kernels that CUPTI has finished timing since the
             # previous tick and add them to per-line statistics.
-            Scalene._update_gpu_kernel_stats()
+            Scalene._poll_gpu_cupti_activity()
 
             # Drain native (C/C++) stacks captured by our C-level sigaction
             # handler. Those stacks reflect the *interrupted* user code (e.g.
@@ -1036,6 +1037,43 @@ class Scalene:
                     f"  To view in terminal: scalene view --cli{file_arg}",
                     file=sys.stderr,
                 )
+                gpu_pm_mode = str(json_output.get("gpu_pm_mode", "") or "")
+                if json_output.get("cupti_gpu"):
+                    if gpu_pm_mode == "range" or json_output.get(
+                        "cupti_range_profiling"
+                    ):
+                        print(
+                            "Scalene: Range profiling tier (expert roofline on "
+                            "target line(s); higher overhead than PM sampling).",
+                            file=sys.stderr,
+                        )
+                    elif json_output.get("cupti_pm_sampling") and gpu_pm_mode in (
+                        "multipass",
+                        "sampled",
+                        "",
+                    ):
+                        print(
+                            "Scalene: PM sampling tier (~15–25% overhead). For "
+                            "exact roofline on the hottest line (optional, "
+                            "higher overhead):\n"
+                            f"  scalene run --gpu --gpu-pm-precise=hot "
+                            f"--gpu-pm-precise-from-profile={outfile} YOUR_SCRIPT.py",
+                            file=sys.stderr,
+                        )
+                if (
+                    json_output.get("cupti_gpu")
+                    and not json_output.get("cupti_pm_sampling")
+                    and not json_output.get("cupti_range_profiling")
+                    and Scalene.__cupti is not None
+                    and getattr(Scalene.__args, "gpu_pm", True)
+                ):
+                    print(
+                        "Scalene: CUPTI kernel time was recorded but PM counters "
+                        "(BW/F, AI) are empty. On Windows, run PowerShell as "
+                        "Administrator and enable GPU performance counters in "
+                        "NVIDIA Control Panel.",
+                        file=sys.stderr,
+                    )
             return json_output != {}
 
         else:
@@ -1153,6 +1191,12 @@ class Scalene:
             with contextlib.ExitStack() as stack:
                 _ = [stack.enter_context(s.lock) for s in Scalene.__sigqueues]
                 stats.stop_clock()
+                if Scalene.__cupti is not None and sys.platform != "win32":
+                    Scalene.__cupti.flush()
+                    Scalene._record_gpu_kernels(Scalene.__cupti.drain())
+                    Scalene._record_gpu_sync_events(
+                        Scalene.__cupti.drain_sync_events()
+                    )
                 Scalene.output_profile()
                 stats.start_clock()
 
@@ -1235,7 +1279,100 @@ class Scalene:
         return Scalene.__tracing.should_trace(filename, func)
 
     @staticmethod
-    def _update_gpu_kernel_stats() -> None:
+    def _poll_gpu_cupti_activity() -> None:
+        """Flush CUPTI activity/PM buffers and sync events without draining kernels.
+
+        Kernel records are deferred to profile stop so PM counters can attach
+        (see test/cupti_pm_diag.py).
+
+        On Windows, CPU sampling runs on a background thread. Calling CUPTI
+        flush/decode there while PM Sampling is active crashes the process
+        (native access violation). Sync callbacks still flush on each
+        cudaDeviceSynchronize; full collection runs at profile stop.
+        """
+        if sys.platform == "win32":
+            return
+        if Scalene.__cupti is None:
+            return
+        if Scalene.__cupti.pm_mode != 2:
+            Scalene.__cupti.maybe_rotate_pm_pass()
+        Scalene.__cupti.flush()
+        Scalene._record_gpu_sync_events(Scalene.__cupti.drain_sync_events())
+
+    @staticmethod
+    def _finalize_gpu_cupti_stats() -> None:
+        """Drain all CUPTI kernel records at profile stop (diag-style path)."""
+        if Scalene.__cupti is None:
+            return
+        Scalene.__cupti.flush()
+        # Repeat flush/drain while PM is active: each pass attaches counters to
+        # more kernels as PM sample buffers fill (same idea as cupti_pm_diag).
+        for _ in range(8):
+            if Scalene.__cupti.pm_mode != 2:
+                Scalene.__cupti.maybe_rotate_pm_pass()
+            Scalene.__cupti.flush()
+            batch = Scalene.__cupti.drain()
+            if not batch:
+                break
+            Scalene._record_gpu_kernels(batch)
+        if Scalene.__cupti.pm_mode != 2:
+            Scalene.__cupti.finalize_multipass()
+        Scalene.__cupti.flush()
+        Scalene._record_gpu_kernels(Scalene.__cupti.drain(force=True))
+        if Scalene.__cupti.pm_mode == 2:
+            Scalene._apply_range_merged_counters()
+        elif Scalene.__cupti.pm_mode != 2:
+            Scalene._apply_line_pm_aggregation()
+        Scalene._ensure_gpu_peak_metrics()
+        gpu_stats = Scalene.__stats.gpu_stats
+        if gpu_stats.peak_dram_gbps > 0.0:
+            Scalene.__json.peak_dram_gbps = gpu_stats.peak_dram_gbps
+        if gpu_stats.peak_fp32_flops_per_sec > 0.0:
+            Scalene.__json.peak_fp32_flops_per_sec = gpu_stats.peak_fp32_flops_per_sec
+        if os.environ.get("SCALENE_CUPTI_PM_DEBUG"):
+            from scalene.scalene_statistics import counter_is_rate_metric
+
+            gpu_stats = Scalene.__stats.gpu_stats
+            for fname, line_map in gpu_stats.gpu_kernel_time.items():
+                for lineno, kt in line_map.items():
+                    if kt <= 0:
+                        continue
+                    counters = gpu_stats.gpu_counter_samples[fname][lineno]
+                    if counters:
+                        display = {
+                            metric: (
+                                gpu_stats.average_counter(fname, lineno, metric)
+                                if counter_is_rate_metric(metric)
+                                else gpu_stats.total_counter(fname, lineno, metric)
+                            )
+                            for metric in counters
+                        }
+                        print(
+                            f"Scalene: PM debug {fname}:{lineno} "
+                            f"keys={sorted(counters.keys())} "
+                            f"vals={display}",
+                            file=sys.stderr,
+                        )
+        Scalene.__cupti.stop()
+        Scalene._record_gpu_sync_events(Scalene.__cupti.drain_sync_events())
+
+    @staticmethod
+    def _apply_range_merged_counters() -> None:
+        """Replace per-kernel range samples with cumulative exact counters."""
+        if Scalene.__cupti is None:
+            return
+        for fname, lineno, counters, meta in Scalene.__cupti.drain_range_merged():
+            if counters:
+                Scalene.__stats.gpu_stats.set_line_pm_counters(
+                    Filename(fname),
+                    LineNumber(lineno),
+                    counters,
+                    from_range=True,
+                    range_meta=meta,
+                )
+
+    @staticmethod
+    def _update_gpu_kernel_stats(force_drain: bool = False) -> None:
         """Collect finished GPU kernels from CUPTI into per-line statistics.
 
         CUPTI reports each kernel's runtime asynchronously, some time after the
@@ -1246,32 +1383,69 @@ class Scalene:
         if Scalene.__cupti is None:
             return
         Scalene.__cupti.flush()
-        Scalene._record_gpu_kernels(Scalene.__cupti.drain())
+        Scalene._record_gpu_kernels(Scalene.__cupti.drain(force=force_drain))
         Scalene._record_gpu_sync_events(Scalene.__cupti.drain_sync_events())
+
+    @staticmethod
+    def _ensure_gpu_peak_metrics(device_index: Optional[int] = None) -> None:
+        """Refresh roofline peak estimates once CUDA may be initialized."""
+        if Scalene.__accelerator is None:
+            return
+        if device_index is None:
+            if Scalene.__cupti is not None:
+                device_index = Scalene.__cupti.primary_device()
+            else:
+                device_index = 0
+        gpu_stats = Scalene.__stats.gpu_stats
+        if gpu_stats.peak_dram_gbps <= 0.0 and hasattr(
+            Scalene.__accelerator, "peak_dram_bandwidth_gbps"
+        ):
+            peak_dram = Scalene.__accelerator.peak_dram_bandwidth_gbps(device_index)
+            if peak_dram > 0.0:
+                gpu_stats.peak_dram_gbps = peak_dram
+                Scalene.__json.peak_dram_gbps = peak_dram
+        if gpu_stats.peak_fp32_flops_per_sec <= 0.0 and hasattr(
+            Scalene.__accelerator, "peak_fp32_flops_per_sec"
+        ):
+            peak_fp32 = Scalene.__accelerator.peak_fp32_flops_per_sec(device_index)
+            if peak_fp32 > 0.0:
+                gpu_stats.peak_fp32_flops_per_sec = peak_fp32
+                Scalene.__json.peak_fp32_flops_per_sec = peak_fp32
 
     @staticmethod
     def _record_gpu_kernels(records: list) -> None:
         """Add drained GPU kernel records to per-line GPU statistics.
 
-        Each record is a tuple from the native backend, already attributed to
-        the line of Python that launched the kernel:
-
-            (filename, lineno, device_id, duration_ns [, counters])
-
-        The first four fields are always present. ``counters``, when included,
-        is a ``dict[str, float]`` of PM Sampling values for that kernel's time
-        window (see GPU_COUNTER_* names in scalene_statistics.py).
+        Each record is parsed via ``parse_kernel_record`` (see scalene_cupti.py).
         """
+        from scalene.scalene_cupti import parse_kernel_record
+
         gpu_stats = Scalene.__stats.gpu_stats
         for record in records:
-            filename, lineno, _device_id, duration_ns = record[:4]
-            counters = record[4] if len(record) > 4 else {}
+            filename, lineno, device_id, duration_ns, start_ns, end_ns, counters, meta = (
+                parse_kernel_record(tuple(record))
+            )
+            if device_id >= 0:
+                Scalene._ensure_gpu_peak_metrics(device_id)
             gpu_stats.record_kernel(
                 Filename(filename),
                 LineNumber(lineno),
                 duration_ns,
                 counters,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                meta=meta,
             )
+
+    @staticmethod
+    def _apply_line_pm_aggregation() -> None:
+        """Replace per-kernel PM with one merged window per Python line."""
+        if Scalene.__cupti is None or not getattr(Scalene.__cupti, "pm_enabled", True):
+            return
+        Scalene.__stats.gpu_stats.apply_line_pm_aggregation(
+            Scalene.__cupti.query_pm_window
+        )
+        Scalene.__stats.gpu_stats.fill_missing_pm_from_sibling_lines()
 
     @staticmethod
     def _record_gpu_sync_events(records: list) -> None:
@@ -1313,6 +1487,8 @@ class Scalene:
 
         # Begin fine-grained GPU profiling if CUPTI is available.
         if Scalene.__cupti is not None:
+            if Scalene.__args is not None:
+                Scalene.__cupti.set_pm_enabled(getattr(Scalene.__args, "gpu_pm", True))
             Scalene.__cupti.start()
 
         if Scalene.__args.memory:
@@ -1353,8 +1529,32 @@ class Scalene:
         # finish between the last tick and teardown would otherwise be lost,
         # which would systematically drop the final kernels of short programs.
         if Scalene.__cupti is not None:
-            Scalene._update_gpu_kernel_stats()
-            Scalene.__cupti.stop()
+            Scalene._finalize_gpu_cupti_stats()
+            pm_kernels = sum(
+                sum(metric_map.values())
+                for file_map in Scalene.__stats.gpu_stats.gpu_counter_kernel_count.values()
+                for metric_map in file_map.values()
+            )
+            kernel_time = sum(
+                sum(line_map.values())
+                for line_map in Scalene.__stats.gpu_stats.gpu_kernel_time.values()
+            )
+            if kernel_time > 0.0 and pm_kernels <= 0.0 and getattr(
+                Scalene.__args, "gpu_pm", True
+            ):
+                pm_mode = getattr(Scalene.__json, "gpu_pm_mode", "")
+                if pm_mode == "range":
+                    print(
+                        "Scalene: Range profiling was active but no exact "
+                        "counters were attached to GPU kernels.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        "Scalene: PM Sampling was active but no counters were "
+                        "attached to GPU kernels (BW/F and AI will be empty).",
+                        file=sys.stderr,
+                    )
 
         if Scalene.__args.outfile:
             Scalene.__profile_filename = Filename(
@@ -1580,6 +1780,59 @@ class Scalene:
         # This allows accurate attribution of JIT-compiled code in these frameworks
         # Skip when gpu=False (i.e., --cpu-only mode) to avoid overhead
         if Scalene.__args.gpu:
+            if Scalene.__cupti is not None:
+                from scalene.scalene_library_registry import set_cupti_owns_gpu_profiling
+                from scalene.scalene_torch import set_cupti_gpu_profiling_active
+
+                # Framework GPU tracers (Kineto/TF) conflict with CUPTI PM Sampling.
+                set_cupti_owns_gpu_profiling(True)
+                set_cupti_gpu_profiling_active(True)
+                gpu_pm = getattr(Scalene.__args, "gpu_pm", True)
+                gpu_pm_multipass = getattr(Scalene.__args, "gpu_pm_multipass", False)
+                from scalene.scalene_cupti_metrics import (
+                    parse_gpu_pm_metric,
+                    parse_gpu_pm_precise,
+                )
+                from scalene.scalene_gpu_bottleneck import resolve_gpu_pm_mode
+
+                gpu_pm_precise_raw = getattr(Scalene.__args, "gpu_pm_precise", "") or ""
+                precise_targets = parse_gpu_pm_precise(gpu_pm_precise_raw)
+                gpu_pm_precise = bool(precise_targets)
+                Scalene.__json.gpu_pm_enabled = gpu_pm
+                Scalene.__json.gpu_pm_multipass = (
+                    gpu_pm_multipass and gpu_pm and not gpu_pm_precise
+                )
+                Scalene.__json.gpu_pm_precise = gpu_pm_precise
+                Scalene.__json.gpu_pm_mode = resolve_gpu_pm_mode(
+                    gpu_pm_enabled=gpu_pm,
+                    gpu_pm_multipass=Scalene.__json.gpu_pm_multipass,
+                    gpu_pm_precise=gpu_pm_precise,
+                )
+                Scalene.__cupti.set_pm_enabled(gpu_pm)
+                if gpu_pm:
+                    metric = getattr(Scalene.__args, "gpu_pm_metric", "") or ""
+                    slot = parse_gpu_pm_metric(metric)
+                    if precise_targets:
+                        resolved = [
+                            (os.path.realpath(path), lineno)
+                            for path, lineno in precise_targets
+                        ]
+                        Scalene.__cupti.set_pm_mode(2)
+                        Scalene.__cupti.set_range_targets(resolved)
+                        print(
+                            "Scalene: Range profiling active "
+                            f"(exact multi-metric counters on "
+                            f"{len(resolved)} target line(s)).",
+                            file=sys.stderr,
+                        )
+                        os.environ["SCALENE_CUPTI_SKIP_WARMUP"] = "1"
+                    elif gpu_pm_multipass:
+                        Scalene.__cupti.set_pm_mode(True)
+                    else:
+                        Scalene.__cupti.set_pm_mode(False)
+                        if slot >= 0:
+                            Scalene.__cupti.set_preferred_pm_slot(slot)
+                Scalene.__cupti.start()
             Scalene.__library_profilers.initialize()
             Scalene.__library_profilers.start_all()
             # Keep reference to torch profiler for MPS-specific handling
@@ -1607,10 +1860,12 @@ class Scalene:
             exit_status = 1
 
         finally:
+            # Stop framework profilers before CUPTI teardown so Kineto releases
+            # cuptiProfiler* handles and PM counters can flush at profile end.
+            if Scalene.__args.gpu:
+                Scalene.__library_profilers.stop_all()
+                Scalene._merge_library_profiler_timing()
             self.stop()
-            # Stop all library profilers and merge timing data into statistics
-            Scalene.__library_profilers.stop_all()
-            Scalene._merge_library_profiler_timing()
 
             if Scalene.__args.memory:
                 # Disable line tracing and clean up tracer resources
@@ -1814,8 +2069,12 @@ class Scalene:
             Scalene.__json.gpu = Scalene.__output.gpu
             Scalene.__json.gpu_device = Scalene.__accelerator.gpu_device()
             if hasattr(Scalene.__accelerator, "peak_dram_bandwidth_gbps"):
-                Scalene.__json.peak_dram_gbps = (
-                    Scalene.__accelerator.peak_dram_bandwidth_gbps()
+                peak_dram = Scalene.__accelerator.peak_dram_bandwidth_gbps()
+                Scalene.__json.peak_dram_gbps = peak_dram
+                Scalene.__stats.gpu_stats.peak_dram_gbps = peak_dram
+            if hasattr(Scalene.__accelerator, "peak_fp32_flops_per_sec"):
+                Scalene.__stats.gpu_stats.peak_fp32_flops_per_sec = (
+                    Scalene.__accelerator.peak_fp32_flops_per_sec()
                 )
 
         else:
@@ -1825,6 +2084,20 @@ class Scalene:
             Scalene.__json.gpu_device = ""
 
         Scalene.set_initialized()
+
+        if args.gpu and Scalene.__cupti is not None and getattr(
+            args, "gpu_pm_precise", ""
+        ):
+            from scalene.scalene_gpu_pm_precise import resolve_gpu_pm_precise_for_run
+
+            try:
+                resolved = resolve_gpu_pm_precise_for_run(args, left)
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"Scalene: --gpu-pm-precise failed: {exc}", file=sys.stderr)
+                sys.exit(1)
+            if resolved:
+                args.gpu_pm_precise = resolved
+
         Scalene.run_profiler(args, left)
 
     @staticmethod

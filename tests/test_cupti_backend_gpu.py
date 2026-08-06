@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +25,7 @@ from typing import Any
 import pytest
 
 from scalene.scalene_gpu_bottleneck import GPU_BOTTLENECK_SYNC, cupti_line_display_fields
+from scalene.scalene_cupti import parse_kernel_record
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SMOKE_SCRIPT = REPO_ROOT / "test" / "cupti_smoke.py"
@@ -49,9 +51,17 @@ MATMUL_LINE = _smoke_matmul_line()
 SYNC_LINE = _smoke_sync_line()
 
 
-def _run_scalene_cupti_profile(tmp_path: Path) -> dict[str, Any]:
+def _run_scalene_cupti_profile(
+    tmp_path: Path,
+    *,
+    extra_args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Run ``scalene run --gpu`` on the smoke script; retry on empty output."""
     last: subprocess.CompletedProcess | None = None
+    run_env = os.environ.copy()
+    if env:
+        run_env.update(env)
     for attempt in range(1, _SCALENE_ATTEMPTS + 1):
         outfile = tmp_path / f"cupti-smoke-{attempt}.json"
         cmd = [
@@ -63,6 +73,7 @@ def _run_scalene_cupti_profile(tmp_path: Path) -> dict[str, Any]:
             "--no-browser",
             "-o",
             str(outfile),
+            *(extra_args or []),
             str(SMOKE_SCRIPT),
         ]
         try:
@@ -72,6 +83,7 @@ def _run_scalene_cupti_profile(tmp_path: Path) -> dict[str, Any]:
                 capture_output=True,
                 text=True,
                 timeout=_SCALENE_TIMEOUT,
+                env=run_env,
             )
         except subprocess.TimeoutExpired:
             continue
@@ -237,17 +249,20 @@ class TestCuptiStatisticsIntegration:
             torch.cuda.synchronize()
 
             cupti.flush()
-            records = cupti.drain()
+            records = cupti.drain(force=True)
             sync_events = cupti.drain_sync_events()
 
             for record in records:
-                filename, lineno, _device_id, duration_ns = record[:4]
-                counters = record[4] if len(record) > 4 else {}
+                filename, lineno, _device_id, duration_ns, start_ns, end_ns, counters = (
+                    parse_kernel_record(tuple(record))
+                )
                 gpu.record_kernel(
                     Filename(filename),
                     LineNumber(lineno),
                     duration_ns,
                     counters,
+                    start_ns=start_ns,
+                    end_ns=end_ns,
                 )
             for filename, lineno in sync_events:
                 gpu.record_sync_event(Filename(filename), LineNumber(lineno))
@@ -285,9 +300,14 @@ class TestCuptiStatisticsIntegration:
             if _same_file(str(fname))
         ) >= 1.0
 
-        counter_records = [r for r in records if len(r) > 4 and r[4]]
+        counter_records = [
+            counters
+            for record in records
+            for counters in [parse_kernel_record(tuple(record))[6]]
+            if counters
+        ]
         if counter_records:
-            sample_counters = counter_records[0][4]
+            sample_counters = counter_records[0]
             assert isinstance(sample_counters, dict)
             assert len(sample_counters) > 0
 
@@ -332,7 +352,7 @@ class TestCuptiSmokeScript:
         assert total_kernel_sec >= 0.01
         assert float(matmul.get("n_gpu_percent", 0) or 0) > 0
 
-        kernel_ms, _util, _ai, _bound = cupti_line_display_fields(matmul)
+        kernel_ms, _bw, _flops, _ai, _bound = cupti_line_display_fields(matmul)
         assert kernel_ms, "matmul line should format nonzero CUPTI kernel time for display"
 
         sync = by_lineno.get(SYNC_LINE, {})
@@ -341,9 +361,13 @@ class TestCuptiSmokeScript:
         )
 
         # PM counters are optional (driver/GPU dependent); validate shape when present.
-        if float(matmul.get("n_gpu_dram_bw_pct", 0) or 0) > 0 or float(
-            matmul.get("n_gpu_flops_pct", 0) or 0
-        ) > 0:
+        bw_pct = float(matmul.get("n_gpu_dram_bw_pct", 0) or 0)
+        flop_pct = float(matmul.get("n_gpu_flops_pct", 0) or 0)
+        ai_source = str(matmul.get("n_gpu_ai_source", "") or "")
+        if bw_pct > 0 or flop_pct > 0:
+            assert matmul.get("gpu_counter_precision") in ("sampled", "exact", "")
+        # AI needs dram bytes (multipass) or op counters; single-pass BW% alone is not enough.
+        if ai_source in ("counters", "estimated_roofline"):
             assert float(matmul.get("n_gpu_arithmetic_intensity", 0) or 0) > 0
             assert matmul.get("gpu_bottleneck") in {
                 "memory",
@@ -352,3 +376,50 @@ class TestCuptiSmokeScript:
                 "launch",
                 "sync",
             }
+
+
+@requires_gpu
+@requires_cupti
+@pytestmark_gpu
+class TestCuptiWindowsSafety:
+    """Windows-specific CUPTI safety: mid-run flush is disabled on the timer thread."""
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only regression")
+    def test_scalene_run_gpu_completes_on_windows(self, tmp_path: Path) -> None:
+        """Full ``scalene run --gpu`` must not crash when PM is active on Windows.
+
+        CUPTI flush/decode from the CPU sampling background thread crashes the
+        process on Windows; ``_poll_gpu_cupti_activity()`` is a no-op there.
+        """
+        profile = _run_scalene_cupti_profile(tmp_path)
+        assert profile.get("cupti_gpu") is True
+        by_lineno = _smoke_lines_by_lineno(profile)
+        total_kernel_sec = sum(
+            float(line.get("n_gpu_kernel_time_sec", 0) or 0)
+            for line in by_lineno.values()
+        )
+        assert total_kernel_sec >= 0.01, "expected CUPTI kernel time on Windows"
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only regression")
+    def test_no_gpu_pm_completes_on_windows(self, tmp_path: Path) -> None:
+        """``--no-gpu-pm`` path must also complete cleanly on Windows."""
+        profile = _run_scalene_cupti_profile(tmp_path, extra_args=["--no-gpu-pm"])
+        assert profile.get("cupti_gpu") is True
+        assert profile.get("cupti_pm_sampling") is False
+
+    def test_cupti_pm_sampling_when_pm_test_env(self, tmp_path: Path) -> None:
+        """Privileged GPU CI: set SCALENE_GPU_PM_TEST=1 to require PM counters."""
+        if os.environ.get("SCALENE_GPU_PM_TEST") != "1":
+            pytest.skip(
+                "Set SCALENE_GPU_PM_TEST=1 on admin GPU runners to assert PM attach"
+            )
+        profile = _run_scalene_cupti_profile(tmp_path)
+        assert profile.get("cupti_pm_sampling") is True, (
+            "expected cupti_pm_sampling when PM privileges are available"
+        )
+        matmul = _smoke_lines_by_lineno(profile).get(MATMUL_LINE, {})
+        dram_bw = float(matmul.get("n_gpu_dram_bw_pct", 0) or 0)
+        flops_pct = float(matmul.get("n_gpu_flops_pct", 0) or 0)
+        assert dram_bw > 0 or flops_pct > 0, (
+            "expected at least one PM throughput metric on the matmul line"
+        )

@@ -574,7 +574,7 @@ def find_cuda():
             "library_dirs": library_dirs,
             # cudart is required for CUPTI activity/callback registration.
             # nvperf_* provides the Host Profiling API used by PM Sampling.
-            "libraries": ["cupti", "cudart", "nvperf_host", "nvperf_target"],
+            "libraries": ["cupti", "cudart", "cuda", "nvperf_host", "nvperf_target"],
         }
     return None
 
@@ -596,6 +596,7 @@ def cupti_extension():
         sources=[
             "scalene/scalene_cupti_backend.cpp",
             "scalene/scalene_cupti_pm_sampling.cpp",
+            "scalene/scalene_cupti_range.cpp",
         ],
         include_dirs=[".", "src", "src/include"] + cuda["include_dirs"],
         library_dirs=cuda["library_dirs"],

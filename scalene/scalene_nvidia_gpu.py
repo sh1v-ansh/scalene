@@ -124,38 +124,103 @@ class ScaleneNVIDIAGPU(ScaleneAccelerator):
                         # First check is to protect against return of None
                         # from incompatible NVIDIA drivers.
                         total_used_GPU_memory += proc.usedGpuMemory / 1048576
-        if total_used_GPU_memory <= 0.0:
-            # Windows/WDDM often omits per-process usedGpuMemory; use device-wide
-            # used memory so GPU memory columns are not blank on CUDA workloads.
+        if total_used_GPU_memory <= 0.0 and self.__ngpus == 1:
+            # Windows/WDDM often omits per-process usedGpuMemory. Device-wide
+            # memory is only used on single-GPU systems to avoid over-counting.
             with contextlib.suppress(Exception):
-                for i in range(self.__ngpus):
-                    info = pynvml.nvmlDeviceGetMemoryInfo(self.__handle[i])
-                    total_used_GPU_memory += info.used / 1048576.0
+                info = pynvml.nvmlDeviceGetMemoryInfo(self.__handle[0])
+                total_used_GPU_memory = info.used / 1048576.0
         return total_used_GPU_memory
 
-    def peak_dram_bandwidth_gbps(self) -> float:
-        """Estimate peak device DRAM bandwidth (GB/s) for derived BW % fallback."""
-        if not self.has_gpu():
-            return 0.0
-        total = 0.0
+    def _cuda_device_properties(self, device_index: int):
+        """Return torch.cuda device properties, initializing CUDA if needed."""
         with contextlib.suppress(Exception):
             import torch
 
-            for i in range(self.__ngpus):
-                props = torch.cuda.get_device_properties(i)
-                mem_clock_mhz = pynvml.nvmlDeviceGetMaxClockInfo(
-                    self.__handle[i], pynvml.NVML_CLOCK_MEM
+            if not torch.cuda.is_available():
+                return None
+            if not torch.cuda.is_initialized():
+                torch.cuda.init()
+            if device_index < 0 or device_index >= torch.cuda.device_count():
+                return None
+            return torch.cuda.get_device_properties(device_index)
+        return None
+
+    def _mem_clock_mhz(self, device_index: int) -> float:
+        clock = 0.0
+        with contextlib.suppress(Exception):
+            clock = float(
+                pynvml.nvmlDeviceGetMaxClockInfo(
+                    self.__handle[device_index], pynvml.NVML_CLOCK_MEM
                 )
-                # DDR: 2 transfers per clock; bus width in bits.
-                total += (
-                    2.0
-                    * mem_clock_mhz
-                    * 1e6
-                    * float(props.memory_bus_width)
-                    / 8.0
-                    / 1e9
+            )
+        if clock <= 0.0:
+            with contextlib.suppress(Exception):
+                clock = float(
+                    pynvml.nvmlDeviceGetMaxClockInfo(
+                        self.__handle[device_index], pynvml.NVML_CLOCK_SM
+                    )
                 )
-        return total / self.__ngpus if self.__ngpus else 0.0
+        return clock
+
+    def _memory_bus_width_bits(self, device_index: int) -> int:
+        if not self.has_gpu():
+            return 0
+        if device_index < 0 or device_index >= self.__ngpus:
+            device_index = 0
+        with contextlib.suppress(Exception):
+            return int(
+                pynvml.nvmlDeviceGetMemoryBusWidth(self.__handle[device_index])
+            )
+        props = self._cuda_device_properties(device_index)
+        if props is not None:
+            return int(getattr(props, "memory_bus_width", 0) or 0)
+        return 0
+
+    def peak_dram_bandwidth_gbps(self, device_index: int = 0) -> float:
+        """Estimate peak device DRAM bandwidth (GB/s) for roofline fallbacks."""
+        if not self.has_gpu():
+            return 0.0
+        if device_index < 0 or device_index >= self.__ngpus:
+            device_index = 0
+        mem_clock_mhz = self._mem_clock_mhz(device_index)
+        bus_width = self._memory_bus_width_bits(device_index)
+        if mem_clock_mhz <= 0.0 or bus_width <= 0:
+            return 0.0
+        # DDR: 2 transfers per clock; bus width in bits.
+        return 2.0 * mem_clock_mhz * 1e6 * float(bus_width) / 8.0 / 1e9
+
+    def peak_fp32_flops_per_sec(self, device_index: int = 0) -> float:
+        """Estimate peak FP32 throughput (FLOP/s) for roofline AI fallback."""
+        if not self.has_gpu():
+            return 0.0
+        if device_index < 0 or device_index >= self.__ngpus:
+            device_index = 0
+        props = self._cuda_device_properties(device_index)
+        if props is None:
+            return 0.0
+        sm_count = int(props.multi_processor_count)
+        legacy_clock_khz = float(getattr(props, "clock_rate", 0) or 0)
+        clock_hz = 0.0
+        if legacy_clock_khz > 0.0:
+            clock_hz = legacy_clock_khz * 1e3
+        else:
+            with contextlib.suppress(Exception):
+                sm_clock_mhz = float(
+                    pynvml.nvmlDeviceGetMaxClockInfo(
+                        self.__handle[device_index], pynvml.NVML_CLOCK_SM
+                    )
+                )
+                clock_hz = sm_clock_mhz * 1e6
+        if clock_hz <= 0.0:
+            return 0.0
+        if props.major >= 8:
+            cores_per_sm = 128
+        elif props.major == 7:
+            cores_per_sm = 64 if props.minor == 0 else 128
+        else:
+            cores_per_sm = 128
+        return sm_count * cores_per_sm * 2.0 * clock_hz
 
     def get_num_cores(self) -> int:
         return self.__ngpus

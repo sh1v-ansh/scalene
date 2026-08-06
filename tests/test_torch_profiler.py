@@ -121,6 +121,24 @@ class TestTorchProfilerUnit:
         profiler.clear()
         assert profiler.has_gpu_timing() is False
 
+    def test_torch_profiler_skips_cuda_when_cupti_active(self):
+        """Scalene CUPTI PM must not compete with torch.profiler CUDA/Kineto."""
+        from scalene.scalene_torch import (
+            TorchProfiler,
+            is_cuda_available,
+            set_cupti_gpu_profiling_active,
+        )
+
+        set_cupti_gpu_profiling_active(True)
+        try:
+            profiler = TorchProfiler()
+            profiler.start()
+            if is_cuda_available():
+                assert profiler._gpu_enabled is False
+            profiler.stop()
+        finally:
+            set_cupti_gpu_profiling_active(False)
+
 
 class TestTorchProfilerJIT:
     """Tests for JIT function profiling."""

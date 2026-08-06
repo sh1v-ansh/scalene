@@ -492,7 +492,13 @@ class ScaleneOutput:
                     width=7,
                 )
                 tbl.add_column(
-                    Markdown("––––  \n_BW/F", style=self.gpu_color),
+                    Markdown("–––––  \n_BW%", style=self.gpu_color),
+                    style=self.gpu_color,
+                    no_wrap=True,
+                    width=6,
+                )
+                tbl.add_column(
+                    Markdown("–––––  \n_FLOP%", style=self.gpu_color),
                     style=self.gpu_color,
                     no_wrap=True,
                     width=7,

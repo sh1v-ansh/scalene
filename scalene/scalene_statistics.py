@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from functools import total_ordering
 from typing import (
     Any,
+    Callable,
     List,
+    Mapping,
     NewType,
     Optional,
     Set,
@@ -34,6 +36,23 @@ Filename = NewType("Filename", str)
 LineNumber = NewType("LineNumber", PositiveInt)
 ByteCodeIndex = NewType("ByteCodeIndex", int)
 T = TypeVar("T")
+
+
+def normalize_gpu_stat_filename(path: str) -> str:
+    """Canonical path for GPU per-line stats (Activity + range must share keys)."""
+    if not path or path == "<unknown>":
+        return path
+    if not os.path.isabs(path):
+        return path
+    resolved = os.path.realpath(path)
+    if os.name == "nt":
+        resolved = os.path.normcase(resolved)
+    return resolved
+
+
+def gpu_stat_filename(path: Any) -> Filename:
+    """Filename key for CUPTI per-line aggregates (always normalized)."""
+    return Filename(normalize_gpu_stat_filename(str(path)))
 
 
 @dataclass(frozen=True)
@@ -481,13 +500,58 @@ class MemoryStatistics:
 GPU_COUNTER_DRAM_BYTES = "dram__bytes.sum"
 GPU_COUNTER_FP32_OPS = "smsp__sass_thread_inst_executed_op_fp32_pred_on.sum"
 GPU_COUNTER_FFMA_OPS = "smsp__sass_thread_inst_executed_op_ffma_pred_on.sum"
+GPU_COUNTER_INST_EXECUTED_SUM = "sm__inst_executed_realtime.sum"
+
+# PM sampling may store avg/rate inst_executed under their raw metric names;
+# only .sum canonical keys are used for counter-based AI.
+GPU_COUNTER_INST_EXECUTED_AVG_PREFIX = "sm__inst_executed_realtime.avg"
+
+# If PM op/byte ratio is below this, counters are incompatible scales (common
+# when inst_executed PM samples are merged with dram__bytes from another pass).
+GPU_AI_MIN_PLAUSIBLE_RATIO = 0.01
+
+# Borrow missing PM throughput metrics from nearby lines (train forward/backward).
+GPU_PM_SIBLING_LINE_DISTANCE = 5
+
+# When SM throughput % is unavailable, multipass uses occupancy as a FLOP%
+# proxy. Occupancy measures active warps, not FMA throughput; on memory-
+# saturated kernels it overstates compute vs DRAM throughput for roofline AI.
+# Calibrated on mem-bound GEMM (cupti_bench.py); override via env for other
+# workload shapes (see CUPTI-GPU-Development.md §P1).
+def _parse_occupancy_scale() -> float:
+    raw = os.environ.get("SCALENE_GPU_OCCUPANCY_SCALE", "0.386")
+    try:
+        val = float(raw)
+        return val if val > 0.0 else 0.386
+    except ValueError:
+        return 0.386
+
+
+GPU_OCCUPANCY_TO_COMPUTE_UTIL = _parse_occupancy_scale()
+
+
+def counter_is_rate_metric(metric: str) -> bool:
+    """True for PM throughput / occupancy / ratio counters (average, not sum)."""
+    return ".pct" in metric or ".ratio" in metric or ".avg." in metric
 
 # Utilization and throughput metrics used when classifying bottlenecks.
 GPU_COUNTER_SM_CYCLES = "sm__cycles_active.sum"
 GPU_COUNTER_ACHIEVED_OCCUPANCY = "sm__warps_active.avg.pct_of_peak_sustained_active"
 GPU_COUNTER_L2_HIT_RATE = "lts__t_sector_hit_rate.pct"
 GPU_COUNTER_DRAM_BW_PCT = "dram__throughput.avg.pct_of_peak_sustained_active"
+GPU_COUNTER_DRAM_BW_PCT_ELAPSED = (
+    "dram__throughput.avg.pct_of_peak_sustained_elapsed"
+)
+# Active-only DRAM % often saturates near 100% on short kernels; not Nsight SOL elapsed.
+GPU_DRAM_BW_ACTIVE_SATURATION = 95.0
+# Below this DRAM throughput %, utilization-roofline AI ratios are not meaningful.
+GPU_ROOFLINE_MIN_BW_PCT = 5.0
+# Reject utilization-roofline AI above this (guards divide-by-tiny-BW blowups).
+GPU_ROOFLINE_MAX_AI = 500.0
+# Kernels per bench iter above this ⇒ multi-kernel forward line (not GEMM hybrid).
+GPU_MULTI_KERNEL_PER_ITER_RATIO = 2.0
 GPU_COUNTER_FLOPS_PCT = "sm__throughput.avg.pct_of_peak_sustained_active"
+GPU_COUNTER_FLOPS_PCT_ELAPSED = "sm__throughput.avg.pct_of_peak_sustained_elapsed"
 GPU_COUNTER_TENSOR_CORE_PCT = (
     "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"
 )
@@ -544,6 +608,12 @@ class GPUStatistics:
             defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         )
 
+        # Kernels that contributed each PM counter (for averaging; may be
+        # fewer than gpu_kernel_count when some drains lack PM data).
+        self.gpu_counter_kernel_count: dict[Any, dict[Any, dict[str, float]]] = (
+            defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
+        )
+
         # How many times cudaDeviceSynchronize (or equivalent) was called from
         # each source line. High counts indicate CPU-GPU synchronization cost.
         self.gpu_sync_count: dict[Any, dict[Any, float]] = defaultdict(
@@ -561,6 +631,34 @@ class GPUStatistics:
             lambda: defaultdict(float)
         )
 
+        # Merged Activity timestamp window per line for line-level PM aggregation
+        # (min kernel start, max kernel end across all kernels on that line).
+        self.gpu_line_window_start_ns: dict[Any, dict[Any, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
+        self.gpu_line_window_end_ns: dict[Any, dict[Any, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
+
+        # Peak FP32 throughput (FLOP/s) for roofline AI when sass op counters
+        # are unavailable in PM sampling (common on Ada/RTX 40xx).
+        self.peak_fp32_flops_per_sec: float = 0.0
+        # Peak DRAM bandwidth (GB/s) for roofline ridge and BW% fallback.
+        self.peak_dram_gbps: float = 0.0
+
+        # Per-launch kernel catalog (name, grid, block) for hybrid static AI.
+        self.gpu_kernel_launches: dict[Any, dict[Any, list[Any]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+
+        # Range profiling metadata per line (exact counters, replay counts).
+        self.gpu_line_range_exact: dict[Any, dict[Any, bool]] = defaultdict(
+            lambda: defaultdict(bool)
+        )
+        self.gpu_range_bytes_replay_count: dict[Any, dict[Any, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
+
     def clear(self) -> None:
         """Reset all GPU statistics."""
         self.gpu_samples.clear()
@@ -569,13 +667,23 @@ class GPUStatistics:
         self.total_gpu_samples = 0.0
         self.gpu_kernel_time.clear()
         self.gpu_counter_samples.clear()
+        self.gpu_counter_kernel_count.clear()
         self.gpu_sync_count.clear()
         self.gpu_short_kernel_count.clear()
         self.gpu_kernel_count.clear()
+        self.gpu_line_window_start_ns.clear()
+        self.gpu_line_window_end_ns.clear()
+        self.gpu_kernel_launches.clear()
+        self.gpu_line_range_exact.clear()
+        self.gpu_range_bytes_replay_count.clear()
+
+    def _prefer_elapsed_pm(self, filename: Any, lineno: Any) -> bool:
+        """Range exact lines prefer elapsed throughput % (matches Nsight SOL)."""
+        return bool(self.gpu_line_range_exact[filename][lineno])
 
     def average_counter(self, filename: Any, lineno: Any, metric: str) -> float:
         """Return the mean accumulated value for one PM counter on a line."""
-        count = self.gpu_kernel_count[filename][lineno]
+        count = self.gpu_counter_kernel_count[filename][lineno].get(metric, 0.0)
         if count <= 0.0:
             return 0.0
         return self.gpu_counter_samples[filename][lineno].get(metric, 0.0) / count
@@ -584,62 +692,597 @@ class GPUStatistics:
         """Return the accumulated (summed) value for one PM counter on a line."""
         return self.gpu_counter_samples[filename][lineno].get(metric, 0.0)
 
-    def effective_dram_bw_pct(
+    def _range_replay_count(self, filename: Any, lineno: Any) -> int:
+        """Range replay samples for byte counter aggregation on this line."""
+        from scalene.scalene_gpu_sass_flops import _infer_bytes_replay_count
+
+        stored = self.gpu_range_bytes_replay_count[filename][lineno]
+        if stored > 0:
+            return stored
+        cumulative = self.total_counter(filename, lineno, GPU_COUNTER_DRAM_BYTES)
+        return _infer_bytes_replay_count(cumulative, 0)
+
+    def _activity_kernel_count(self, filename: Any, lineno: Any) -> float:
+        """Activity-attributed launch count (fallbacks when the counter is missing)."""
+        count = self.gpu_kernel_count[filename][lineno]
+        if count > 0.0:
+            return count
+        launches = self.gpu_kernel_launches[filename][lineno]
+        if launches:
+            return float(len(launches))
+        bench_iters = os.environ.get("SCALENE_GPU_BENCH_ITERS", "")
+        if bench_iters:
+            try:
+                parsed = float(int(bench_iters))
+                if parsed > 0.0:
+                    return parsed
+            except ValueError:
+                pass
+        return 0.0
+
+    def _bench_iteration_count(self) -> int:
+        """Optional iteration count from ``SCALENE_GPU_BENCH_ITERS``."""
+        raw = os.environ.get("SCALENE_GPU_BENCH_ITERS", "").strip()
+        if not raw:
+            return 0
+        try:
+            parsed = int(raw)
+            return parsed if parsed > 0 else 0
+        except ValueError:
+            return 0
+
+    def line_hybrid_pm_bytes_eligible(self, filename: Any, lineno: Any) -> bool:
+        """True when PM throughput may estimate per-replay bytes (dense GEMM bench lines)."""
+        from scalene.scalene_gpu_sass_flops import (
+            _gemm_problem_size,
+            launches_include_gemm,
+        )
+
+        if _gemm_problem_size() is None:
+            return False
+        launches = self.gpu_kernel_launches[filename][lineno]
+        if not launches_include_gemm(launches):
+            return False
+        bench_iters = self._bench_iteration_count()
+        kernel_count = self.gpu_kernel_count[filename][lineno]
+        if bench_iters > 0 and kernel_count > bench_iters * GPU_MULTI_KERNEL_PER_ITER_RATIO:
+            return False
+        if len(launches) > 0:
+            unique_names = {launch.name for launch in launches}
+            if len(unique_names) > 2:
+                return False
+        return True
+
+    def line_is_multi_kernel_forward(self, filename: Any, lineno: Any) -> bool:
+        """True when the line aggregates many distinct kernels (CNN/transformer forwards)."""
+        if self.line_hybrid_pm_bytes_eligible(filename, lineno):
+            return False
+        launches = self.gpu_kernel_launches[filename][lineno]
+        if launches:
+            unique_names = {launch.name for launch in launches}
+            if len(unique_names) > 2:
+                return True
+        bench_iters = self._bench_iteration_count()
+        kernel_count = self.gpu_kernel_count[filename][lineno]
+        if bench_iters > 0:
+            if kernel_count > float(bench_iters) * GPU_MULTI_KERNEL_PER_ITER_RATIO:
+                return True
+        if self.gpu_line_range_exact[filename][lineno]:
+            replays = self._range_replay_count(filename, lineno)
+            if replays > 10 and kernel_count > replays * GPU_MULTI_KERNEL_PER_ITER_RATIO:
+                return True
+        return False
+
+    def _range_per_launch_kernel_sec(self, filename: Any, lineno: Any) -> float:
+        kernel_sec = self.gpu_kernel_time[filename][lineno]
+        if kernel_sec <= 0.0:
+            return 0.0
+        if self.gpu_line_range_exact[filename][lineno]:
+            bench_iters = self._bench_iteration_count()
+            if bench_iters > 0:
+                return kernel_sec / float(bench_iters)
+            count = self._activity_kernel_count(filename, lineno)
+            if count > 0.0:
+                return kernel_sec / count
+            replays = self._range_replay_count(filename, lineno)
+            if replays > 0:
+                return kernel_sec / float(replays)
+        count = self._activity_kernel_count(filename, lineno)
+        if count > 0.0:
+            return kernel_sec / count
+        launches = self.gpu_kernel_launches[filename][lineno]
+        if launches:
+            mean_ns = sum(rec.duration_ns for rec in launches) / float(len(launches))
+            if mean_ns > 0:
+                return mean_ns / 1e9
+        return 0.0
+
+    def bytes_replay_count(self, filename: Any, lineno: Any) -> int:
+        """Replay count for dividing cumulative DRAM bytes into per-replay values."""
+        stored = self.gpu_range_bytes_replay_count[filename][lineno]
+        if stored > 0:
+            return stored
+        from scalene.scalene_gpu_sass_flops import launches_include_gemm
+
+        launches = self.gpu_kernel_launches[filename][lineno]
+        bench_iters = self._bench_iteration_count()
+        if launches_include_gemm(launches) and bench_iters > 0:
+            return bench_iters
+        kernel_count = int(self.gpu_kernel_count[filename][lineno])
+        if kernel_count > 0:
+            return kernel_count
+        if bench_iters > 0:
+            return bench_iters
+        if launches:
+            return len(launches)
+        return 0
+
+    def _dram_throughput_pct_for_byte_estimation(
+        self, filename: Any, lineno: Any
+    ) -> float:
+        """PM DRAM throughput % suitable for byte estimation (no bytes/time fallback)."""
+        pct_el = self.average_counter(
+            filename, lineno, GPU_COUNTER_DRAM_BW_PCT_ELAPSED
+        )
+        if pct_el > 0.0:
+            return min(100.0, pct_el)
+        pct = self.average_counter(filename, lineno, GPU_COUNTER_DRAM_BW_PCT)
+        if pct <= 0.0 or pct != pct:
+            return 0.0
+        if pct >= GPU_DRAM_BW_ACTIVE_SATURATION and pct_el <= 0.0:
+            return 0.0
+        return min(100.0, pct)
+
+    def estimate_dram_bytes_from_pm(
+        self, filename: Any, lineno: Any, peak_gbps: float
+    ) -> Tuple[float, bool]:
+        """Estimate cumulative DRAM bytes from PM throughput when byte counter is missing."""
+        measured = self.total_counter(filename, lineno, GPU_COUNTER_DRAM_BYTES)
+        if measured > 0.0:
+            return measured, False
+        if not self.line_hybrid_pm_bytes_eligible(filename, lineno):
+            return 0.0, False
+        kernel_sec = self.gpu_kernel_time[filename][lineno]
+        peak = self._peak_dram_gbps(peak_gbps)
+        bw_pct = self._dram_throughput_pct_for_byte_estimation(filename, lineno)
+        if kernel_sec <= 0.0 or peak <= 0.0 or bw_pct <= 0.0:
+            return 0.0, False
+        achieved_gbps = (bw_pct / 100.0) * peak
+        return achieved_gbps * 1e9 * kernel_sec, True
+
+    def effective_dram_bytes_detail(
+        self, filename: Any, lineno: Any, peak_gbps: float
+    ) -> Tuple[float, float, int, bool]:
+        """Return (cumulative_bytes, per_replay_bytes, replay_count, estimated)."""
+        cumulative, estimated = self.estimate_dram_bytes_from_pm(
+            filename, lineno, peak_gbps
+        )
+        replays = self.bytes_replay_count(filename, lineno)
+        if cumulative <= 0.0:
+            return 0.0, 0.0, replays, estimated
+        per_replay = cumulative / float(replays) if replays > 0 else cumulative
+        return cumulative, per_replay, replays, estimated
+
+    def _range_per_replay_bytes(self, filename: Any, lineno: Any) -> float:
+        cumulative = self.total_counter(filename, lineno, GPU_COUNTER_DRAM_BYTES)
+        replays = self._range_replay_count(filename, lineno)
+        if cumulative <= 0.0 or replays <= 0:
+            return 0.0
+        return cumulative / float(replays)
+
+    def _peak_dram_gbps(self, peak_gbps: float) -> float:
+        if peak_gbps > 0.0:
+            return peak_gbps
+        return self.peak_dram_gbps
+
+    def _range_achieved_dram_pct(
         self, filename: Any, lineno: Any, peak_gbps: float
     ) -> float:
-        """DRAM bandwidth % from PM throughput counter, or bytes/kernel-time fallback."""
+        """DRAM % from range per-replay bytes and per-launch kernel time."""
+        peak_gbps = self._peak_dram_gbps(peak_gbps)
+        if peak_gbps <= 0.0:
+            return 0.0
+        per_replay_bytes = self._range_per_replay_bytes(filename, lineno)
+        per_launch_sec = self._range_per_launch_kernel_sec(filename, lineno)
+        if per_replay_bytes <= 0.0 or per_launch_sec <= 0.0:
+            return 0.0
+        achieved_gbps = (per_replay_bytes / 1e9) / per_launch_sec
+        return min(100.0, 100.0 * achieved_gbps / peak_gbps)
+
+    def _range_estimated_sm_pct_from_gemm(self, filename: Any, lineno: Any) -> float:
+        """Estimate SM throughput % when Ada range replay lacks SM elapsed PM."""
+        from scalene.scalene_gpu_sass_flops import (
+            _gemm_problem_size,
+            launches_include_gemm,
+        )
+
+        gemm_n = _gemm_problem_size()
+        if gemm_n is None:
+            return 0.0
+        launches = self.gpu_kernel_launches[filename][lineno]
+        if launches and not launches_include_gemm(launches):
+            return 0.0
+        per_launch_sec = self._range_per_launch_kernel_sec(filename, lineno)
+        peak = self.peak_fp32_flops_per_sec
+        if per_launch_sec <= 0.0 or peak <= 0.0:
+            return 0.0
+        achieved = (2.0 * float(gemm_n) ** 3) / per_launch_sec
+        return min(100.0, 100.0 * achieved / peak)
+
+    def effective_dram_bw_pct(
+        self,
+        filename: Any,
+        lineno: Any,
+        peak_gbps: float,
+        *,
+        for_roofline: bool = False,
+    ) -> float:
+        """DRAM bandwidth % comparable to Nsight SOL elapsed when possible.
+
+        PM ``pct_of_peak_sustained_active`` often reads ~100% on short kernels and
+        is not comparable to Nsight ``pct_of_peak_sustained_elapsed``. When only
+        active is available, export blank (0) unless ``for_roofline`` is set for
+        internal roofline AI estimation.
+        """
+        if (
+            not for_roofline
+            and self.line_is_multi_kernel_forward(filename, lineno)
+        ):
+            return 0.0
+        peak_gbps = self._peak_dram_gbps(peak_gbps)
+        cumulative_bytes = self.total_counter(filename, lineno, GPU_COUNTER_DRAM_BYTES)
+        range_exact = self.gpu_line_range_exact[filename][lineno]
+        range_pct = 0.0
+        if cumulative_bytes > 0.0:
+            range_pct = self._range_achieved_dram_pct(filename, lineno, peak_gbps)
+            if range_pct >= 1.0 or (range_exact and range_pct > 0.0):
+                return range_pct
+        pct_el = self.average_counter(
+            filename, lineno, GPU_COUNTER_DRAM_BW_PCT_ELAPSED
+        )
+        if pct_el >= 1.0:
+            if range_exact and cumulative_bytes > 0.0 and range_pct > 0.0:
+                return range_pct
+            if (
+                range_exact
+                and cumulative_bytes > 0.0
+                and pct_el >= GPU_DRAM_BW_ACTIVE_SATURATION
+            ):
+                return 0.0
+            return min(100.0, pct_el)
         pct = self.average_counter(filename, lineno, GPU_COUNTER_DRAM_BW_PCT)
+        if pct != pct or pct == float("inf") or pct == float("-inf"):  # NaN/inf
+            pct = 0.0
         if pct >= 1.0:
-            return pct
-        bytes_moved = self.total_counter(filename, lineno, GPU_COUNTER_DRAM_BYTES)
+            if (
+                not for_roofline
+                and pct >= GPU_DRAM_BW_ACTIVE_SATURATION
+                and pct_el < 1.0
+            ):
+                return 0.0
+            if (
+                not for_roofline
+                and pct_el < 1.0
+                and self.line_is_multi_kernel_forward(filename, lineno)
+            ):
+                return 0.0
+            return min(100.0, pct)
+        if cumulative_bytes > 0.0:
+            range_pct = self._range_achieved_dram_pct(
+                filename, lineno, peak_gbps
+            )
+            if range_pct > 0.0:
+                return range_pct
+        bytes_moved = cumulative_bytes
         kernel_sec = self.gpu_kernel_time[filename][lineno]
         if bytes_moved <= 0.0 or kernel_sec <= 0.0 or peak_gbps <= 0.0:
             return pct
+        per_launch_sec = self._range_per_launch_kernel_sec(filename, lineno)
+        if per_launch_sec > 0.0 and self._range_replay_count(filename, lineno) > 0:
+            per_replay_bytes = self._range_per_replay_bytes(filename, lineno)
+            if per_replay_bytes > 0.0:
+                achieved_gbps = (per_replay_bytes / 1e9) / per_launch_sec
+                return min(100.0, 100.0 * achieved_gbps / peak_gbps)
         achieved_gbps = (bytes_moved / 1e9) / kernel_sec
         return min(100.0, 100.0 * achieved_gbps / peak_gbps)
 
     def effective_flops_pct(self, filename: Any, lineno: Any) -> float:
-        """SM/compute throughput % from PM counter, with tensor-core fallback."""
+        """SM/compute throughput % from PM counter, with Ada fallbacks."""
+        pct, _proxy = self.effective_flops_pct_detail(filename, lineno)
+        return pct
+
+    def effective_flops_pct_detail(
+        self, filename: Any, lineno: Any
+    ) -> Tuple[float, bool]:
+        """Return (compute throughput %, True when value is occupancy proxy)."""
+        if self._prefer_elapsed_pm(filename, lineno):
+            pct_el = self.average_counter(
+                filename, lineno, GPU_COUNTER_FLOPS_PCT_ELAPSED
+            )
+            if pct_el > 0.0:
+                return min(100.0, pct_el), False
         pct = self.average_counter(filename, lineno, GPU_COUNTER_FLOPS_PCT)
-        if pct >= 1.0:
-            return pct
+        if pct > 0.0:
+            return min(100.0, pct), False
+        pct_el = self.average_counter(filename, lineno, GPU_COUNTER_FLOPS_PCT_ELAPSED)
+        if pct_el > 0.0:
+            return min(100.0, pct_el), False
+        # Multipass on Ada may only collect warps-active when SM throughput fails.
+        occ = self.average_counter(filename, lineno, GPU_COUNTER_ACHIEVED_OCCUPANCY)
+        if occ > 0.0:
+            return min(100.0, occ), True
+        if self._prefer_elapsed_pm(filename, lineno):
+            est = self._range_estimated_sm_pct_from_gemm(filename, lineno)
+            if est > 0.0:
+                return est, True
+        return 0.0, False
+
+    def effective_tensor_core_pct(self, filename: Any, lineno: Any) -> float:
+        """Tensor-core throughput % from PM counters (separate from SM FLOP%)."""
         for alt in (GPU_COUNTER_TENSOR_CORE_PCT, GPU_COUNTER_TENSOR_CORE_PCT_ALT):
             alt_pct = self.average_counter(filename, lineno, alt)
-            if alt_pct >= 1.0:
-                return alt_pct
-        return pct
+            if alt_pct > 0.0:
+                return min(100.0, alt_pct)
+        return 0.0
+
+    def tensor_core_underutilized(self, filename: Any, lineno: Any) -> bool:
+        """True when tensor-core throughput is low relative to compute activity."""
+        from scalene.scalene_gpu_bottleneck import (
+            TENSOR_CORE_LOW_PCT,
+            TENSOR_CORE_UNDERUTIL_SM_MIN_PCT,
+        )
+
+        tc = self.effective_tensor_core_pct(filename, lineno)
+        if tc <= 0.0:
+            return False
+        if tc >= TENSOR_CORE_LOW_PCT:
+            return False
+        sm, is_proxy = self.effective_flops_pct_detail(filename, lineno)
+        if self.line_is_multi_kernel_forward(filename, lineno):
+            return True
+        if is_proxy:
+            return sm >= TENSOR_CORE_UNDERUTIL_SM_MIN_PCT
+        if sm < TENSOR_CORE_UNDERUTIL_SM_MIN_PCT:
+            return False
+        return tc < sm * 0.5
 
     def classify_bottleneck(self, filename: Any, lineno: Any) -> str:
         """Classify the dominant GPU bottleneck at a source line."""
-        from scalene.scalene_gpu_bottleneck import classify_gpu_bottleneck
+        from scalene.scalene_gpu_bottleneck import (
+            GPU_AI_SOURCE_COUNTERS,
+            GPU_AI_SOURCE_INST_PROXY,
+            GPU_AI_SOURCE_ROOFLINE,
+            ai_source_is_trusted_for_roofline,
+            classify_gpu_bottleneck,
+            compute_ridge_point,
+        )
 
-        counters = self.gpu_counter_samples[filename][lineno]
+        raw = self.gpu_counter_samples[filename][lineno]
+        counts = self.gpu_counter_kernel_count[filename][lineno]
+        activity_kernels = self.gpu_kernel_count[filename][lineno]
+        kernel_time_sec = self.gpu_kernel_time[filename][lineno]
+        _ai, ai_source = self.arithmetic_intensity_detail(filename, lineno)
+        ai_is_estimated = not ai_source_is_trusted_for_roofline(ai_source)
+        # Per-metric kernel counts differ after line-level PM aggregation (count=1
+        # for merged window values). Pass pre-averaged counters for PM metrics;
+        # keep the real kernel count for sync/launch heuristics.
+        averaged = {
+            metric: raw[metric] / counts[metric]
+            for metric in raw
+            if counts.get(metric, 0) > 0
+        }
+        ridge = compute_ridge_point(
+            self.peak_fp32_flops_per_sec, self.peak_dram_gbps
+        )
+        if averaged:
+            return classify_gpu_bottleneck(
+                sync_count=self.gpu_sync_count[filename][lineno],
+                kernel_count=activity_kernels,
+                short_kernel_count=self.gpu_short_kernel_count[filename][lineno],
+                kernel_time_sec=kernel_time_sec,
+                arithmetic_intensity=_ai,
+                counters=averaged,
+                ridge_point=ridge,
+                counters_are_averaged=True,
+                ai_is_estimated=ai_is_estimated,
+            )
         return classify_gpu_bottleneck(
             sync_count=self.gpu_sync_count[filename][lineno],
-            kernel_count=self.gpu_kernel_count[filename][lineno],
+            kernel_count=activity_kernels,
             short_kernel_count=self.gpu_short_kernel_count[filename][lineno],
-            arithmetic_intensity=self.arithmetic_intensity(filename, lineno),
-            counters=counters,
+            kernel_time_sec=kernel_time_sec,
+            arithmetic_intensity=_ai,
+            counters=raw,
+            ridge_point=ridge,
+            counters_are_averaged=False,
+            ai_is_estimated=ai_is_estimated,
         )
+
+    def bytes_for_arithmetic_intensity(
+        self, filename: Any, lineno: Any, peak_gbps: float = 0.0
+    ) -> Tuple[float, bool]:
+        """Return (bytes moved, estimated_from_bw_pct)."""
+        bytes_moved, estimated = self.estimate_dram_bytes_from_pm(
+            filename, lineno, peak_gbps
+        )
+        if bytes_moved > 0.0:
+            return bytes_moved, estimated
+        return 0.0, False
+
+    def utilization_roofline_arithmetic_intensity(
+        self, filename: Any, lineno: Any
+    ) -> float:
+        """Estimate FLOP/byte from PM throughput % (standard sampling roofline).
+
+        Uses ridge × (compute_throughput% / dram_throughput%) when both PM
+        counters are ``pct_of_peak_sustained_active``. When SM throughput is
+        missing, scales occupancy (a warp proxy) before applying the ratio.
+        """
+        if self.line_is_multi_kernel_forward(filename, lineno):
+            return 0.0
+        peak_fp32 = self.peak_fp32_flops_per_sec
+        peak_dram = self.peak_dram_gbps
+        if peak_fp32 <= 0.0 or peak_dram <= 0.0:
+            return 0.0
+        ridge = peak_fp32 / (peak_dram * 1e9)
+        bw_pct = self.effective_dram_bw_pct(
+            filename, lineno, peak_dram, for_roofline=True
+        )
+        if bw_pct < GPU_ROOFLINE_MIN_BW_PCT:
+            return 0.0
+        compute_pct, is_proxy = self.effective_flops_pct_detail(filename, lineno)
+        ai = 0.0
+        if compute_pct > 0.0 and not is_proxy:
+            ai = ridge * (compute_pct / bw_pct)
+        else:
+            occ_pct = self.average_counter(
+                filename, lineno, GPU_COUNTER_ACHIEVED_OCCUPANCY
+            )
+            if occ_pct > 0.0 and bw_pct >= 50.0:
+                compute_proxy = occ_pct * GPU_OCCUPANCY_TO_COMPUTE_UTIL
+                ai = ridge * (compute_proxy / bw_pct)
+            else:
+                for alt in (
+                    GPU_COUNTER_TENSOR_CORE_PCT,
+                    GPU_COUNTER_TENSOR_CORE_PCT_ALT,
+                ):
+                    tensor_pct = self.average_counter(filename, lineno, alt)
+                    if tensor_pct > 0.0:
+                        ai = ridge * (tensor_pct / bw_pct)
+                        break
+        if ai <= 0.0 or ai > GPU_ROOFLINE_MAX_AI:
+            return 0.0
+        return ai
 
     def arithmetic_intensity(
         self, filename: Any, lineno: Any
     ) -> float:
-        """Return FLOPs per byte moved for a source line (roofline x-axis).
+        """Return FLOPs per byte moved for a source line (roofline x-axis)."""
+        ai, _source = self.arithmetic_intensity_detail(filename, lineno)
+        return ai
 
-        Computed from accumulated PM Sampling counters. Returns 0.0 when no
-        byte-movement data has been recorded for the line.
-        """
-        counters = self.gpu_counter_samples[filename][lineno]
-        bytes_moved = counters.get(GPU_COUNTER_DRAM_BYTES, 0.0)
-        if bytes_moved <= 0.0:
-            return 0.0
+    def _sass_flop_count(self, counters: Mapping[str, float]) -> Tuple[float, float]:
+        """Return (sass_flop_count, inst_executed_sum) from PM counters."""
         fp32_ops = counters.get(GPU_COUNTER_FP32_OPS, 0.0)
         ffma_ops = counters.get(GPU_COUNTER_FFMA_OPS, 0.0)
-        flop_count = fp32_ops + 2.0 * ffma_ops
-        if flop_count <= 0.0:
+        inst_executed = counters.get(GPU_COUNTER_INST_EXECUTED_SUM, 0.0)
+        if ffma_ops > 0.0 and ffma_ops < 1.0e6 and inst_executed > ffma_ops * 1000.0:
+            ffma_ops = 0.0
+        return fp32_ops + 2.0 * ffma_ops, inst_executed
+
+    def arithmetic_intensity_detail(
+        self, filename: Any, lineno: Any
+    ) -> Tuple[float, str]:
+        """Return (FLOPs/byte, source tag) for a source line.
+
+        Uses PM sass op counters when present; otherwise estimates from achieved
+        compute utilization (FLOP%), kernel time, and device peak FP32.
+        """
+        from scalene.scalene_gpu_bottleneck import (
+            GPU_AI_SOURCE_COUNTERS,
+            GPU_AI_SOURCE_INST_PROXY,
+            GPU_AI_SOURCE_NONE,
+            GPU_AI_SOURCE_ROOFLINE,
+            GPU_AI_SOURCE_SASS_STATIC,
+            counter_ai_diverges_from_roofline,
+        )
+        from scalene.scalene_gpu_sass_flops import (
+            hybrid_ai_enabled,
+        )
+
+        counters = self.gpu_counter_samples[filename][lineno]
+        peak_dram = self.peak_dram_gbps
+        bytes_moved, bytes_estimated = self.bytes_for_arithmetic_intensity(
+            filename, lineno, peak_dram
+        )
+
+        if hybrid_ai_enabled() and (
+            bytes_moved > 0.0 or self.line_hybrid_pm_bytes_eligible(filename, lineno)
+        ):
+            launches = self.gpu_kernel_launches[filename][lineno]
+            replay_count = self.bytes_replay_count(filename, lineno)
+            from scalene.scalene_gpu_sass_flops import (
+                estimate_gemm_static_ai,
+                hybrid_arithmetic_intensity,
+            )
+
+            if bytes_moved > 0.0:
+                gemm_ai = estimate_gemm_static_ai(
+                    launches, bytes_moved, replay_count
+                )
+                if gemm_ai > 0.0:
+                    return gemm_ai, GPU_AI_SOURCE_SASS_STATIC
+                if not bytes_estimated:
+                    hybrid_ai, _static_flops, _bytes_used = hybrid_arithmetic_intensity(
+                        launches, bytes_moved
+                    )
+                    if hybrid_ai > 0.0:
+                        return hybrid_ai, GPU_AI_SOURCE_SASS_STATIC
+
+            elif self.line_hybrid_pm_bytes_eligible(filename, lineno):
+                hybrid_ai, _static_flops, _bytes_used = hybrid_arithmetic_intensity(
+                    launches, bytes_moved
+                )
+                if hybrid_ai > 0.0:
+                    return hybrid_ai, GPU_AI_SOURCE_SASS_STATIC
+
+        util_ai = 0.0
+        if bytes_moved <= 0.0:
+            if not self.line_is_multi_kernel_forward(filename, lineno):
+                util_ai = self.utilization_roofline_arithmetic_intensity(
+                    filename, lineno
+                )
+                if util_ai > 0.0:
+                    return util_ai, GPU_AI_SOURCE_ROOFLINE
+            return 0.0, GPU_AI_SOURCE_NONE
+
+        util_ai = self.utilization_roofline_arithmetic_intensity(filename, lineno)
+        sass_flops, inst_executed = self._sass_flop_count(counters)
+
+        if sass_flops > 0.0:
+            ai = sass_flops / bytes_moved
+            if ai >= GPU_AI_MIN_PLAUSIBLE_RATIO:
+                if util_ai > 0.0 and counter_ai_diverges_from_roofline(ai, util_ai):
+                    return util_ai, GPU_AI_SOURCE_ROOFLINE
+                if bytes_estimated:
+                    return ai, GPU_AI_SOURCE_ROOFLINE
+                return ai, GPU_AI_SOURCE_COUNTERS
+
+        if inst_executed > 0.0:
+            if self.line_is_multi_kernel_forward(filename, lineno):
+                if util_ai > 0.0:
+                    return util_ai, GPU_AI_SOURCE_ROOFLINE
+                return 0.0, GPU_AI_SOURCE_NONE
+            ai = inst_executed / bytes_moved
+            if ai >= GPU_AI_MIN_PLAUSIBLE_RATIO and ai <= GPU_ROOFLINE_MAX_AI:
+                if util_ai > 0.0:
+                    return util_ai, GPU_AI_SOURCE_ROOFLINE
+                return ai, GPU_AI_SOURCE_INST_PROXY
+
+        if util_ai > 0.0:
+            return util_ai, GPU_AI_SOURCE_ROOFLINE
+        roofline_ai = self.roofline_arithmetic_intensity(
+            filename, lineno, bytes_moved
+        )
+        if roofline_ai > 0.0:
+            return roofline_ai, GPU_AI_SOURCE_ROOFLINE
+        return 0.0, GPU_AI_SOURCE_NONE
+
+    def roofline_arithmetic_intensity(
+        self, filename: Any, lineno: Any, bytes_moved: float
+    ) -> float:
+        """Estimate FLOPs/byte from PM FLOP% and kernel time when op counters are missing."""
+        kernel_sec = self.gpu_kernel_time[filename][lineno]
+        peak = self.peak_fp32_flops_per_sec
+        if bytes_moved <= 0.0 or kernel_sec <= 0.0 or peak <= 0.0:
             return 0.0
-        return flop_count / bytes_moved
+        flop_pct = self.effective_flops_pct(filename, lineno)
+        if flop_pct <= 0.0:
+            return 0.0
+        estimated_flops = (flop_pct / 100.0) * peak * kernel_sec
+        if estimated_flops <= 0.0:
+            return 0.0
+        return estimated_flops / bytes_moved
 
     def record_kernel(
         self,
@@ -647,17 +1290,181 @@ class GPUStatistics:
         lineno: Any,
         duration_ns: int,
         counters: dict[str, float] | None = None,
+        start_ns: int = 0,
+        end_ns: int = 0,
+        meta: dict[str, Any] | None = None,
     ) -> None:
         """Accumulate one finished GPU kernel attributed to a source line."""
+        from scalene.scalene_gpu_sass_flops import GpuKernelLaunchRecord, parse_kernel_meta
+
+        filename = gpu_stat_filename(filename)
         self.gpu_kernel_time[filename][lineno] += duration_ns / 1_000_000_000
         self.gpu_kernel_count[filename][lineno] += 1.0
         if duration_ns < GPU_SHORT_KERNEL_THRESHOLD_NS:
             self.gpu_short_kernel_count[filename][lineno] += 1.0
+        if meta:
+            name, grid, block = parse_kernel_meta(meta)
+            if name or any(grid) or any(block):
+                dram_bytes = float((counters or {}).get(GPU_COUNTER_DRAM_BYTES, 0.0))
+                self.gpu_kernel_launches[filename][lineno].append(
+                    GpuKernelLaunchRecord(
+                        name=name,
+                        grid=grid,
+                        block=block,
+                        duration_ns=duration_ns,
+                        dram_bytes=dram_bytes,
+                    )
+                )
+        if start_ns > 0 and end_ns > start_ns:
+            prev_start = self.gpu_line_window_start_ns[filename][lineno]
+            if prev_start == 0 or start_ns < prev_start:
+                self.gpu_line_window_start_ns[filename][lineno] = start_ns
+            prev_end = self.gpu_line_window_end_ns[filename][lineno]
+            if end_ns > prev_end:
+                self.gpu_line_window_end_ns[filename][lineno] = end_ns
         for metric, value in (counters or {}).items():
+            if value != value or value == float("inf") or value == float("-inf"):
+                continue
+            if metric.endswith(".sum") and value <= 0.0:
+                continue
             self.gpu_counter_samples[filename][lineno][metric] += value
+            self.gpu_counter_kernel_count[filename][lineno][metric] += 1.0
+
+    def set_line_pm_counters(
+        self,
+        filename: Any,
+        lineno: Any,
+        counters: Mapping[str, float],
+        *,
+        from_range: bool = False,
+        range_meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Replace per-kernel PM aggregates with one line-level PM window sample."""
+        filename = gpu_stat_filename(filename)
+        self.gpu_counter_samples[filename][lineno].clear()
+        self.gpu_counter_kernel_count[filename][lineno].clear()
+        for metric, value in counters.items():
+            if value > 0.0:
+                self.gpu_counter_samples[filename][lineno][metric] = value
+                self.gpu_counter_kernel_count[filename][lineno][metric] = 1.0
+        if from_range:
+            self.gpu_line_range_exact[filename][lineno] = True
+            bytes_replays = 0
+            if range_meta:
+                bytes_replays = int(range_meta.get("bytes_replay_count", 0) or 0)
+            if bytes_replays <= 0:
+                dram_bytes = float(counters.get(GPU_COUNTER_DRAM_BYTES, 0.0))
+                if dram_bytes > 0.0:
+                    from scalene.scalene_gpu_sass_flops import _infer_bytes_replay_count
+
+                    bytes_replays = _infer_bytes_replay_count(dram_bytes, 0)
+            if bytes_replays > 0:
+                self.gpu_range_bytes_replay_count[filename][lineno] = bytes_replays
+
+    def apply_line_pm_aggregation(
+        self,
+        query_pm_window: Callable[[int, int], Mapping[str, float]],
+    ) -> None:
+        """Re-query PM over merged [min(start), max(end)] per attributed line.
+
+        Line-level query updates metrics it returns; per-kernel PM from each
+        sync is kept for other metrics (multi-pass: each pass covers one slot).
+        """
+        for fname, line_starts in list(self.gpu_line_window_start_ns.items()):
+            for lineno, start_ns in line_starts.items():
+                end_ns = self.gpu_line_window_end_ns[fname][lineno]
+                if start_ns <= 0 or end_ns <= start_ns:
+                    continue
+                if self.gpu_kernel_time[fname][lineno] <= 0.0:
+                    continue
+                counters = query_pm_window(start_ns, end_ns)
+                if not counters:
+                    continue
+                for metric, value in counters.items():
+                    if value > 0.0:
+                        self.gpu_counter_samples[fname][lineno][metric] = value
+                        self.gpu_counter_kernel_count[fname][lineno][metric] = 1.0
+
+    def fill_missing_pm_from_sibling_lines(
+        self, max_distance: int = GPU_PM_SIBLING_LINE_DISTANCE
+    ) -> None:
+        """Copy missing BW%/FLOP% throughput counters from nearby attributed lines.
+
+        Training loops often split forward/backward across adjacent lines; multipass
+        rotation may populate only one metric per line. Borrow from neighbors in
+        the same file when kernel time is present on both lines.
+        """
+        fill_metrics = (
+            GPU_COUNTER_DRAM_BW_PCT,
+            GPU_COUNTER_DRAM_BW_PCT_ELAPSED,
+            GPU_COUNTER_FLOPS_PCT,
+            GPU_COUNTER_FLOPS_PCT_ELAPSED,
+            GPU_COUNTER_ACHIEVED_OCCUPANCY,
+        )
+        for fname, line_times in list(self.gpu_kernel_time.items()):
+            for lineno, kernel_sec in list(line_times.items()):
+                if kernel_sec <= 0.0:
+                    continue
+                for metric in fill_metrics:
+                    if self.average_counter(fname, lineno, metric) > 0.0:
+                        continue
+                    donor = self._find_pm_donor_line(
+                        fname, lineno, metric, max_distance
+                    )
+                    if donor is None:
+                        continue
+                    value = self.gpu_counter_samples[fname][donor].get(metric, 0.0)
+                    if value <= 0.0:
+                        continue
+                    self.gpu_counter_samples[fname][lineno][metric] = value
+                    self.gpu_counter_kernel_count[fname][lineno][metric] = 1.0
+
+    def _find_pm_donor_line(
+        self,
+        fname: Any,
+        lineno: Any,
+        metric: str,
+        max_distance: int,
+    ) -> Optional[Any]:
+        """Pick a donor line with ``metric`` set: nearby first, then same file."""
+        nearby = self._best_pm_donor_in_range(
+            fname, lineno, metric, max_distance=max_distance
+        )
+        if nearby is not None:
+            return nearby
+        return self._best_pm_donor_in_range(
+            fname, lineno, metric, max_distance=None
+        )
+
+    def _best_pm_donor_in_range(
+        self,
+        fname: Any,
+        lineno: Any,
+        metric: str,
+        max_distance: Optional[int],
+    ) -> Optional[Any]:
+        best_lineno: Optional[Any] = None
+        best_distance = 10**9
+        best_kernel_sec = 0.0
+        for other, kernel_sec in self.gpu_kernel_time[fname].items():
+            if other == lineno or kernel_sec <= 0.0:
+                continue
+            distance = abs(int(other) - int(lineno))
+            if max_distance is not None and distance > max_distance:
+                continue
+            if self.gpu_counter_samples[fname][other].get(metric, 0.0) <= 0.0:
+                continue
+            if distance < best_distance or (
+                distance == best_distance and kernel_sec > best_kernel_sec
+            ):
+                best_distance = distance
+                best_kernel_sec = kernel_sec
+                best_lineno = other
+        return best_lineno
 
     def record_sync_event(self, filename: Any, lineno: Any) -> None:
         """Record one CPU-GPU synchronization call at a source line."""
+        filename = gpu_stat_filename(filename)
         self.gpu_sync_count[filename][lineno] += 1.0
 
 
@@ -929,6 +1736,10 @@ class ScaleneStatistics:
         fn_stats.cpu_stats.total_cpu_samples = self.cpu_stats.total_cpu_samples
         fn_stats.gpu_stats.total_gpu_samples = self.gpu_stats.total_gpu_samples
         fn_stats.gpu_stats.n_gpu_samples = self.gpu_stats.n_gpu_samples
+        fn_stats.gpu_stats.peak_fp32_flops_per_sec = (
+            self.gpu_stats.peak_fp32_flops_per_sec
+        )
+        fn_stats.gpu_stats.peak_dram_gbps = self.gpu_stats.peak_dram_gbps
         fn_stats.memory_stats.total_memory_malloc_samples = (
             self.memory_stats.total_memory_malloc_samples
         )
@@ -938,6 +1749,7 @@ class ScaleneStatistics:
         first_line_no = LineNumber(1)
         fn_stats.function_map = self.function_map
         fn_stats.firstline_map = self.firstline_map
+        gpu_fname = gpu_stat_filename(filename)
         for line_no in self.function_map[filename]:
             fn_name = self.function_map[filename][line_no]
             if fn_name == "<module>":
@@ -960,22 +1772,27 @@ class ScaleneStatistics:
             ] += self.gpu_stats.gpu_mem_samples[filename][line_no]
             fn_stats.gpu_stats.gpu_kernel_time[fn_name][
                 first_line_no
-            ] += self.gpu_stats.gpu_kernel_time[filename][line_no]
-            for metric, value in self.gpu_stats.gpu_counter_samples[filename][
+            ] += self.gpu_stats.gpu_kernel_time[gpu_fname][line_no]
+            for metric, value in self.gpu_stats.gpu_counter_samples[gpu_fname][
                 line_no
             ].items():
                 fn_stats.gpu_stats.gpu_counter_samples[fn_name][first_line_no][
                     metric
                 ] += value
+                fn_stats.gpu_stats.gpu_counter_kernel_count[fn_name][first_line_no][
+                    metric
+                ] += self.gpu_stats.gpu_counter_kernel_count[gpu_fname][line_no][
+                    metric
+                ]
             fn_stats.gpu_stats.gpu_sync_count[fn_name][
                 first_line_no
-            ] += self.gpu_stats.gpu_sync_count[filename][line_no]
+            ] += self.gpu_stats.gpu_sync_count[gpu_fname][line_no]
             fn_stats.gpu_stats.gpu_short_kernel_count[fn_name][
                 first_line_no
-            ] += self.gpu_stats.gpu_short_kernel_count[filename][line_no]
+            ] += self.gpu_stats.gpu_short_kernel_count[gpu_fname][line_no]
             fn_stats.gpu_stats.gpu_kernel_count[fn_name][
                 first_line_no
-            ] += self.gpu_stats.gpu_kernel_count[filename][line_no]
+            ] += self.gpu_stats.gpu_kernel_count[gpu_fname][line_no]
             fn_stats.cpu_stats.cpu_utilization[fn_name][
                 first_line_no
             ] += self.cpu_stats.cpu_utilization[filename][line_no]
@@ -1075,6 +1892,17 @@ class ScaleneStatistics:
         src: dict[Any, dict[Any, dict[str, float]]],
     ) -> None:
         """Merge per-line PM counter sums from one stats object into another."""
+        for filename in src:
+            for lineno in src[filename]:
+                for metric, value in src[filename][lineno].items():
+                    dest[filename][lineno][metric] += value
+
+    @staticmethod
+    def increment_gpu_counter_kernel_count(
+        dest: dict[Any, dict[Any, dict[str, float]]],
+        src: dict[Any, dict[Any, dict[str, float]]],
+    ) -> None:
+        """Merge per-line PM counter kernel counts from one stats object into another."""
         for filename in src:
             for lineno in src[filename]:
                 for metric, value in src[filename][lineno].items():
@@ -1201,6 +2029,10 @@ class ScaleneStatistics:
                 )
                 self.increment_gpu_counter_samples(
                     self.gpu_stats.gpu_counter_samples, x.gpu_stats.gpu_counter_samples
+                )
+                self.increment_gpu_counter_kernel_count(
+                    self.gpu_stats.gpu_counter_kernel_count,
+                    x.gpu_stats.gpu_counter_kernel_count,
                 )
                 self.increment_per_line_samples(
                     self.gpu_stats.gpu_sync_count, x.gpu_stats.gpu_sync_count

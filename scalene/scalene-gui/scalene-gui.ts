@@ -8,6 +8,11 @@ import { proposeOptimization } from "./optimizations";
 import {
   cuptiLineDisplayFields,
   hasCuptiLineData,
+  aiPrecisionTitle,
+  CUPTI_PM_MISSING_HINT,
+  CUPTI_EXACT_ROW_HINT,
+  isGpuExactCounterLine,
+  isPmMissingMarker,
 } from "./cupti-display";
 import { unescapeUnicode, memory_consumed_str, time_consumed_str } from "./utils";
 import {
@@ -116,6 +121,8 @@ interface Profile {
   gpu: boolean;
   gpu_device: string;
   cupti_gpu?: boolean;
+  cupti_pm_sampling?: boolean;
+  gpu_pm_mode?: string;
   memory: boolean;
   async_profile?: boolean;
   max_footprint_mb: number;
@@ -428,22 +435,32 @@ function makeTableHeader(
       info: "CUPTI kernel time on this line (milliseconds, from Activity API — always recorded per kernel)",
     });
     columns.push({
-      title: ["GPU", "BW/F"],
+      title: ["GPU", "BW%"],
       color: CopyColor,
       width: 0,
-      info: "CUPTI DRAM bandwidth and compute utilization (percent of peak)",
+      info:
+        "DRAM bandwidth (% of peak sustained). * = kernels ran but this metric was not collected.",
+    });
+    columns.push({
+      title: ["GPU", "FLOP%"],
+      color: CopyColor,
+      width: 0,
+      info:
+        "SM/compute throughput (% of peak sustained). * = not collected this run (see column help).",
     });
     columns.push({
       title: ["GPU", "AI"],
       color: CopyColor,
       width: 0,
-      info: "CUPTI arithmetic intensity (FLOP/byte)",
+      info:
+        "Arithmetic intensity (FLOP/byte). † = exact (range/counters); ~ = estimated roofline; * = not available.",
     });
     columns.push({
       title: ["GPU", "bound"],
       color: CopyColor,
       width: 0,
-      info: "CUPTI bottleneck classification (sync, launch, occupancy, memory, compute)",
+      info:
+        "Bottleneck (sync, launch, occ, mem, cmp). Blank = uncertain when estimated AI uses occupancy-as-FLOP% only.",
     });
   }
   if (hasNeuronData) {
@@ -667,8 +684,15 @@ function makeProfileLine(
       rowClass = "empty-profile";
     }
   }
+  if (prof.cupti_gpu && isGpuExactCounterLine(line)) {
+    rowClass = rowClass ? `${rowClass} gpu-exact-counter-row` : "gpu-exact-counter-row";
+  }
   const fileId = `file-${file_number}`;
-  s += `<tr class="${rowClass}" data-file="${fileId}">`;
+  const rowTitle =
+    prof.cupti_gpu && isGpuExactCounterLine(line)
+      ? ` title="${CUPTI_EXACT_ROW_HINT}"`
+      : "";
+  s += `<tr class="${rowClass}" data-file="${fileId}"${rowTitle}>`;
 
   const total_time_str = String(total_time.toFixed(1)).padStart(10, " ");
   s += `<td style="height: 20; width: 100; vertical-align: middle" align="left" data-sort='${total_time_str}'>`;
@@ -844,20 +868,29 @@ function makeProfileLine(
     }
   }
   if (prof.cupti_gpu) {
-    const [kernelMs, util, aiStr, bound] = cuptiLineDisplayFields(line);
+    const [kernelMs, bw, flops, aiStr, bound] = cuptiLineDisplayFields(line);
+    const pmTitle = (value: string) =>
+      isPmMissingMarker(value) ? ` title="${CUPTI_PM_MISSING_HINT}"` : "";
     if (!has_cupti_results) {
       s += '<td style="width: 60"></td>';
-      s += '<td style="width: 70"></td>';
+      s += '<td style="width: 55"></td>';
+      s += '<td style="width: 55"></td>';
       s += '<td style="width: 50"></td>';
       s += '<td style="width: 50"></td>';
     } else {
       const kernelSort = (line.n_gpu_kernel_time_sec ?? 0) * 1000;
       s += `<td style="width: 60; vertical-align: middle" align="right" data-sort="${kernelSort}">`;
       s += `<font style="font-size: small" color="${CopyColor}">${kernelMs}&nbsp;&nbsp;</font></td>`;
-      const sortUtil = (line.n_gpu_dram_bw_pct ?? 0) + (line.n_gpu_flops_pct ?? 0);
-      s += `<td style="width: 70; vertical-align: middle" align="right" data-sort="${sortUtil}">`;
-      s += `<font style="font-size: small" color="${CopyColor}">${util}&nbsp;&nbsp;</font></td>`;
-      s += `<td style="width: 50; vertical-align: middle" align="right" data-sort="${line.n_gpu_arithmetic_intensity ?? 0}">`;
+      const sortBw = line.n_gpu_dram_bw_pct ?? 0;
+      s += `<td style="width: 55; vertical-align: middle" align="right" data-sort="${sortBw}"${pmTitle(bw)}>`;
+      s += `<font style="font-size: small" color="${CopyColor}">${bw}&nbsp;&nbsp;</font></td>`;
+      const sortFlops = line.n_gpu_flops_pct ?? 0;
+      s += `<td style="width: 55; vertical-align: middle" align="right" data-sort="${sortFlops}"${pmTitle(flops)}>`;
+      s += `<font style="font-size: small" color="${CopyColor}">${flops}&nbsp;&nbsp;</font></td>`;
+      const aiTitle =
+        aiPrecisionTitle(line) ||
+        (isPmMissingMarker(aiStr) ? CUPTI_PM_MISSING_HINT : "");
+      s += `<td style="width: 50; vertical-align: middle" align="right" data-sort="${line.n_gpu_arithmetic_intensity ?? 0}" title="${aiTitle}">`;
       s += `<font style="font-size: small" color="${CopyColor}">${aiStr}&nbsp;&nbsp;</font></td>`;
       s += `<td style="width: 50; vertical-align: middle" align="right">`;
       s += `<font style="font-size: small" color="${CopyColor}">${bound}&nbsp;&nbsp;</font></td>`;
