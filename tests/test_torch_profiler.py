@@ -5,6 +5,8 @@ JIT-compiled PyTorch functions, not just to the call site. Also tests
 GPU profiling when CUDA is available.
 """
 
+import sys
+
 import pytest
 
 # Skip all tests if torch is not available
@@ -377,7 +379,7 @@ for _ in range(100):
         try:
             # Run scalene on the test file
             proc = subprocess.run(
-                ['python3', '-m', 'scalene', 'run', '-o', profile_file, '--cli', test_file],
+                [sys.executable, '-m', 'scalene', 'run', '-o', profile_file, '--cli', test_file],
                 capture_output=True,
                 text=True,
                 timeout=120
