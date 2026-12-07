@@ -1,0 +1,62 @@
+{
+  "scope": "full Scalene CLI; two 256x256 forward matmuls plus backward; 10 iterations; PM off",
+  "collection": {
+    "dropped_activity_records": 0,
+    "kernel_records": 103,
+    "unmatched_correlation_records": 0
+  },
+  "expected_forward_lines": [
+    11,
+    12
+  ],
+  "recovered_backward_lines": [
+    11,
+    12
+  ],
+  "lines": [
+    {
+      "line": 11,
+      "kernel_sec": 0.000249159,
+      "source": {
+        "torch_backward": 20.0,
+        "torch_dispatch": 10.0
+      }
+    },
+    {
+      "line": 12,
+      "kernel_sec": 0.000249704,
+      "source": {
+        "torch_backward": 20.0,
+        "torch_dispatch": 10.0
+      }
+    },
+    {
+      "line": 13,
+      "kernel_sec": 0.000194631,
+      "source": {
+        "torch_dispatch": 40.0
+      }
+    },
+    {
+      "line": 22,
+      "kernel_sec": 4.64e-06,
+      "source": {
+        "torch_dispatch": 1.0
+      }
+    },
+    {
+      "line": 23,
+      "kernel_sec": 4.32e-06,
+      "source": {
+        "torch_dispatch": 1.0
+      }
+    },
+    {
+      "line": 24,
+      "kernel_sec": 4.32e-06,
+      "source": {
+        "torch_dispatch": 1.0
+      }
+    }
+  ]
+}

@@ -1,5 +1,10 @@
 # Multi-GPU / Worker-Thread Line Attribution — Prototypes & Overhead Study
 
+> **Update, 2026-12-07:** The scripts below remain standalone historical
+> prototypes. A new opt-in CUPTI integration and fresh single-GPU validation
+> are documented in [CUPTI source attribution](../../docs/cupti-source-attribution.md).
+> The measurements below are not measurements of that integration.
+
 **Date:** 2026-09-19
 **Branch:** `cupti-4060-validation` (worktree)
 **Hardware:** NVIDIA GeForce RTX 4060 **Laptop** GPU (Ada, AD107), CC 8.9, 8 GB, driver 591.66, Windows 11, WDDM.

@@ -1,0 +1,31 @@
+{
+  "collection": {
+    "dropped_activity_records": 0,
+    "kernel_records": 12,
+    "unmatched_correlation_records": 0
+  },
+  "lines": [
+    {
+      "line": 32,
+      "kernel_sec": 4.608E-06,
+      "source": {
+        "torch_dispatch": 1.0
+      }
+    },
+    {
+      "line": 33,
+      "kernel_sec": 4.288E-06,
+      "source": {
+        "torch_dispatch": 1.0
+      }
+    },
+    {
+      "line": 37,
+      "kernel_sec": 0.000110689,
+      "source": {
+        "torch_dispatch": 10.0
+      }
+    }
+  ],
+  "scope": "full Scalene CLI, 256x256, 10 matmuls, PM off"
+}

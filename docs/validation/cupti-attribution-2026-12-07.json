@@ -1,0 +1,235 @@
+{
+  "date": "2026-12-07",
+  "hardware": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "os": "Windows",
+  "workload": "two 256x256 FP32 matmuls and backward, 50 iterations, 3 warmups",
+  "method": "fresh process per measurement, collector and adapter warmed before timing",
+  "scope": "direct collector, PM off; excludes startup/finalization and whole-Scalene profiling",
+  "median_workload_ms": {
+    "baseline": 61.55490002129227,
+    "stack": 82.0445999270305,
+    "torch": 154.90760002285242
+  },
+  "overhead_vs_baseline_pct": {
+    "stack": 33.2868705800037,
+    "torch": 151.6576259067415
+  },
+  "measurements": [
+    {
+      "mode": "baseline",
+      "workers": 1,
+      "iters_per_worker": 50,
+      "workload_ms": 71.18329999502748,
+      "kernels": 0,
+      "attribution_sources": {},
+      "backward_lines": [],
+      "expected_forward_lines": [
+        33,
+        34
+      ],
+      "forward_lines": [],
+      "collection": {},
+      "scope": "single_gpu_steady_state_excludes_startup_and_drain",
+      "trial": 1
+    },
+    {
+      "mode": "stack",
+      "workers": 1,
+      "iters_per_worker": 50,
+      "workload_ms": 91.69390005990863,
+      "kernels": 530,
+      "attribution_sources": {
+        "python_stack": 318,
+        "other_thread_heuristic": 212
+      },
+      "backward_lines": [],
+      "expected_forward_lines": [
+        33,
+        34
+      ],
+      "forward_lines": [],
+      "collection": {
+        "kernel_records": 530,
+        "unmatched_correlation_records": 0,
+        "dropped_activity_records": 0
+      },
+      "scope": "single_gpu_steady_state_excludes_startup_and_drain",
+      "trial": 1
+    },
+    {
+      "mode": "torch",
+      "workers": 1,
+      "iters_per_worker": 50,
+      "workload_ms": 154.90760002285242,
+      "kernels": 530,
+      "attribution_sources": {
+        "torch_dispatch": 318,
+        "torch_backward": 212
+      },
+      "backward_lines": [
+        33,
+        34
+      ],
+      "expected_forward_lines": [
+        33,
+        34
+      ],
+      "forward_lines": [
+        33,
+        34,
+        35
+      ],
+      "collection": {
+        "kernel_records": 530,
+        "unmatched_correlation_records": 0,
+        "dropped_activity_records": 0
+      },
+      "scope": "single_gpu_steady_state_excludes_startup_and_drain",
+      "trial": 1
+    },
+    {
+      "mode": "torch",
+      "workers": 1,
+      "iters_per_worker": 50,
+      "workload_ms": 156.09280008357018,
+      "kernels": 530,
+      "attribution_sources": {
+        "torch_dispatch": 318,
+        "torch_backward": 212
+      },
+      "backward_lines": [
+        33,
+        34
+      ],
+      "expected_forward_lines": [
+        33,
+        34
+      ],
+      "forward_lines": [
+        33,
+        34,
+        35
+      ],
+      "collection": {
+        "kernel_records": 530,
+        "unmatched_correlation_records": 0,
+        "dropped_activity_records": 0
+      },
+      "scope": "single_gpu_steady_state_excludes_startup_and_drain",
+      "trial": 2
+    },
+    {
+      "mode": "baseline",
+      "workers": 1,
+      "iters_per_worker": 50,
+      "workload_ms": 59.82460000086576,
+      "kernels": 0,
+      "attribution_sources": {},
+      "backward_lines": [],
+      "expected_forward_lines": [
+        33,
+        34
+      ],
+      "forward_lines": [],
+      "collection": {},
+      "scope": "single_gpu_steady_state_excludes_startup_and_drain",
+      "trial": 2
+    },
+    {
+      "mode": "stack",
+      "workers": 1,
+      "iters_per_worker": 50,
+      "workload_ms": 77.93929998297244,
+      "kernels": 530,
+      "attribution_sources": {
+        "python_stack": 318,
+        "other_thread_heuristic": 212
+      },
+      "backward_lines": [],
+      "expected_forward_lines": [
+        33,
+        34
+      ],
+      "forward_lines": [],
+      "collection": {
+        "kernel_records": 530,
+        "unmatched_correlation_records": 0,
+        "dropped_activity_records": 0
+      },
+      "scope": "single_gpu_steady_state_excludes_startup_and_drain",
+      "trial": 2
+    },
+    {
+      "mode": "stack",
+      "workers": 1,
+      "iters_per_worker": 50,
+      "workload_ms": 82.0445999270305,
+      "kernels": 530,
+      "attribution_sources": {
+        "python_stack": 318,
+        "other_thread_heuristic": 212
+      },
+      "backward_lines": [],
+      "expected_forward_lines": [
+        33,
+        34
+      ],
+      "forward_lines": [],
+      "collection": {
+        "kernel_records": 530,
+        "unmatched_correlation_records": 0,
+        "dropped_activity_records": 0
+      },
+      "scope": "single_gpu_steady_state_excludes_startup_and_drain",
+      "trial": 3
+    },
+    {
+      "mode": "torch",
+      "workers": 1,
+      "iters_per_worker": 50,
+      "workload_ms": 138.03069991990924,
+      "kernels": 530,
+      "attribution_sources": {
+        "torch_dispatch": 318,
+        "torch_backward": 212
+      },
+      "backward_lines": [
+        33,
+        34
+      ],
+      "expected_forward_lines": [
+        33,
+        34
+      ],
+      "forward_lines": [
+        33,
+        34,
+        35
+      ],
+      "collection": {
+        "kernel_records": 530,
+        "unmatched_correlation_records": 0,
+        "dropped_activity_records": 0
+      },
+      "scope": "single_gpu_steady_state_excludes_startup_and_drain",
+      "trial": 3
+    },
+    {
+      "mode": "baseline",
+      "workers": 1,
+      "iters_per_worker": 50,
+      "workload_ms": 61.55490002129227,
+      "kernels": 0,
+      "attribution_sources": {},
+      "backward_lines": [],
+      "expected_forward_lines": [
+        33,
+        34
+      ],
+      "forward_lines": [],
+      "collection": {},
+      "scope": "single_gpu_steady_state_excludes_startup_and_drain",
+      "trial": 3
+    }
+  ]
+}

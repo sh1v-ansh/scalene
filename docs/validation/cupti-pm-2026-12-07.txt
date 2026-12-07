@@ -1,0 +1,8 @@
+C:\Envs\ml-torch\Lib\site-packages\torch\cuda\__init__.py:61: FutureWarning: The pynvml package is deprecated. Please install nvidia-ml-py instead. If you did not install pynvml directly, please report this to the maintainers of the package that installed pynvml for you.
+  import pynvml  # type: ignore[import]
+cupti available: True
+kernels drained: 60, with PM counters: 60
+sample counter keys: ['dram__throughput.avg.pct_of_peak_sustained_active']
+  dram__throughput.avg.pct_of_peak_sustained_active: 100
+PM counters attached, but effective DRAM bandwidth is not reportable
+Active-only saturation or multi-kernel forward suppression can intentionally hide BW%; inspect the collected counter keys above.

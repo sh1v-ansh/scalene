@@ -1,5 +1,8 @@
 # GPU profiling with Scalene
 
+For the experimental `--gpu-attribution torch` integration, its measured
+overhead and validation limits, see [CUPTI source attribution](cupti-source-attribution.md).
+
 Scalene profiles NVIDIA GPUs at **Python line granularity**: which lines launch kernels, how long they run, and (when hardware counters are available) whether the GPU is memory- or compute-bound.
 
 This is aimed at Python users (ML, simulation, rendering) who want actionable hints tied to source code—not a replacement for Nsight.
