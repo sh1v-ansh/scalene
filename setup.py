@@ -1,16 +1,17 @@
 import sys
 import sysconfig
+import runpy
 from os import environ, path
 from pathlib import Path
 
 from setuptools import find_packages, setup
 from setuptools.extension import Extension
 
-# needed for isolated environment
-sys.path.insert(0, str(Path(__file__).parent.resolve()))
-from scalene.scalene_config import scalene_version
-
-sys.path.pop(0)
+# Read version metadata without importing Scalene, IPython, or optional frameworks.
+# Importing the package can also load native DLLs that build_ext must replace.
+scalene_version = runpy.run_path(
+    str(Path(__file__).parent / "scalene" / "scalene_config.py")
+)["scalene_version"]
 
 
 if sys.platform == "darwin":
@@ -554,6 +555,16 @@ def find_cuda():
             None,
         )
         if cupti_inc is None:
+            continue
+        host_header = Path(cupti_inc) / "cupti_profiler_host.h"
+        required = (
+            "cuptiProfilerHostGetSinglePassSets",
+            "cuptiProfilerHostGetMetricsInSinglePassSet",
+        )
+        host_api = host_header.read_text(encoding="utf-8", errors="ignore") if host_header.is_file() else ""
+        if not all(symbol in host_api for symbol in required):
+            print(f"Skipping CUDA/CUPTI at {root}: required Profiler Host APIs are missing. "
+                  "Use CUDA 13.3 or newer with these APIs; CPU/NVML profiling remains available.")
             continue
         if sys.platform == "win32":
             lib_candidates = [
