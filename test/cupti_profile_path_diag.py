@@ -2,6 +2,9 @@
 
 Unlike test/cupti_pm_diag.py (single drain before stop), this mimics the
 profiler: flush/sync during the loop, then drain before stop, stop, force drain.
+
+Exit 0 means effective DRAM bandwidth was reportable. Exit 2 means it was not;
+PM counters can still be present when the analysis intentionally suppresses BW%.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ def main() -> None:
     if not torch.cuda.is_available():
         raise SystemExit("CUDA required")
 
-    from scalene.scalene_cupti import ScaleneCUPTI
+    from scalene.scalene_cupti import ScaleneCUPTI, parse_kernel_record
     from scalene.scalene_statistics import (
         Filename,
         GPUStatistics,
@@ -31,8 +34,6 @@ def main() -> None:
     print("cupti available:", cupti.is_available())
     if not cupti.is_available():
         raise SystemExit(1)
-
-    this_file = __file__
 
     cupti.start()
     try:
@@ -48,21 +49,28 @@ def main() -> None:
         # Finalize like scalene_profiler._finalize_gpu_cupti_stats().
         cupti.flush()
         records = cupti.drain()
-        cupti.stop()
-        records += cupti.drain(force=True)
-        cupti.drain_sync_events()
     finally:
-        pass
+        cupti.stop()
+    records += cupti.drain(force=True)
+    cupti.drain_sync_events()
 
-    for record in records:
-        filename, lineno, _device, duration_ns = record[:4]
-        counters = record[4] if len(record) > 4 else {}
-        gpu.record_kernel(Filename(filename), LineNumber(lineno), duration_ns, counters)
+    parsed_records = [parse_kernel_record(record) for record in records]
+    for record in parsed_records:
+        filename, lineno, _device, duration_ns, start_ns, end_ns, counters, meta = record
+        gpu.record_kernel(
+            Filename(filename),
+            LineNumber(lineno),
+            duration_ns,
+            counters,
+            start_ns=start_ns,
+            end_ns=end_ns,
+            meta=meta,
+        )
 
-    with_counters = [r for r in records if len(r) > 4 and r[4]]
+    with_counters = [r for r in parsed_records if r[6]]
     print(f"kernels drained: {len(records)}, with PM counters: {len(with_counters)}")
     if with_counters:
-        sample = with_counters[0][4]
+        sample = with_counters[0][6]
         print("sample counter keys:", sorted(sample.keys()))
         for key in sorted(sample):
             print(f"  {key}: {sample[key]:.4g}")
@@ -77,7 +85,14 @@ def main() -> None:
     if peak >= 1.0:
         print(f"best effective_dram_bw_pct: {best[2]:.1f} on {best[0]}:{best[1]}")
         sys.exit(0)
-    print("effective_dram_bw_pct stayed 0 (PM unavailable or attach failed)")
+    if with_counters:
+        print("PM counters attached, but effective DRAM bandwidth is not reportable")
+        print(
+            "Active-only saturation or multi-kernel forward suppression can "
+            "intentionally hide BW%; inspect the collected counter keys above."
+        )
+    else:
+        print("no PM counters attached (PM unavailable or attach failed)")
     sys.exit(2)
 
 

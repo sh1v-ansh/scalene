@@ -13,7 +13,7 @@ def main() -> None:
     if not torch.cuda.is_available():
         raise SystemExit("CUDA required")
 
-    from scalene.scalene_cupti import ScaleneCUPTI
+    from scalene.scalene_cupti import ScaleneCUPTI, parse_kernel_record
 
     cupti = ScaleneCUPTI()
     print("cupti available:", cupti.is_available())
@@ -34,27 +34,25 @@ def main() -> None:
     finally:
         cupti.stop()
 
-    total_ns = sum(r[3] for r in records)
-    with_field = [r for r in records if len(r) > 4]
-    with_counters = [r for r in with_field if r[4]]
+    parsed_records = [parse_kernel_record(record) for record in records]
+    total_ns = sum(r[3] for r in parsed_records)
+    with_counters = [r for r in parsed_records if r[6]]
     print(f"kernels drained: {len(records)}, total_ns={total_ns}")
-    print(f"kernels with counter dict: {len(with_field)}")
     print(f"kernels with nonempty counters: {len(with_counters)}")
     if with_counters:
-        sample = with_counters[0][4]
+        sample = with_counters[0][6]
         print(f"sample counter keys ({len(sample)}):")
         for key in sorted(sample):
             print(f"  {key}: {sample[key]:.4g}")
     else:
         print("no PM counters attached")
-        if not with_field:
-            print(
-                "PM Sampling did not start (run PowerShell as Administrator, "
-                "or enable GPU performance counters in NVIDIA Control Panel)."
-            )
-        elif records:
+        print(
+            "Check PM support and GPU counter permissions (run PowerShell as "
+            "Administrator, or enable GPU performance counters in NVIDIA Control Panel)."
+        )
+        if records:
             print("first record:", records[0][:4])
-            print("empty counter dict on first kernel with field:", with_field[0][4])
+            print("counter dict on first kernel:", parsed_records[0][6])
     sys.exit(0 if with_counters else 2)
 
 
