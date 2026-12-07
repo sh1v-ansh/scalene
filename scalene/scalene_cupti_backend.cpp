@@ -26,6 +26,8 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -38,7 +40,18 @@ constexpr size_t kActivityBufferBytes = 1024 * 1024;
 struct SourceLine {
   std::string filename;
   int lineno;
+  std::string attribution = "python_stack";
 };
+
+// Python framework hooks explicitly propagate context to the launching thread.
+// A shared session flag invalidates contexts even if backward raises on a worker.
+struct SourceContext {
+  SourceLine line;
+  std::shared_ptr<std::atomic<bool>> session;
+};
+using SourceSession = std::shared_ptr<std::atomic<bool>>;
+thread_local std::vector<SourceContext> g_source_contexts;
+constexpr const char *kSourceSession = "scalene.cupti.source_session";
 
 struct CompletedKernel {
   std::string filename;
@@ -48,6 +61,7 @@ struct CompletedKernel {
   uint64_t end_ns;
   uint64_t duration_ns;
   std::string name;
+  std::string attribution;
   uint32_t grid_x = 0;
   uint32_t grid_y = 0;
   uint32_t grid_z = 0;
@@ -62,7 +76,11 @@ std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_pm_enabled{true};
 
 CUpti_SubscriberHandle g_subscriber = nullptr;
-uint8_t *g_activity_buffer = nullptr;
+std::mutex g_buffer_mutex;
+std::vector<std::unique_ptr<uint8_t[]>> g_free_activity_buffers;
+std::atomic<uint64_t> g_activity_records{0};
+std::atomic<uint64_t> g_unmatched_records{0};
+std::atomic<uint64_t> g_dropped_records{0};
 
 std::mutex g_correlation_mutex;
 std::unordered_map<uint32_t, SourceLine> g_correlation_map;
@@ -219,7 +237,8 @@ static bool get_location_from_thread(PyThreadState *thread_state,
   return walk_frame_stack(frame, filename, lineno);
 }
 
-static bool get_python_location(std::string &filename, int &lineno) {
+static bool get_python_location(std::string &filename, int &lineno,
+                                bool &other_thread) {
   if (!Py_IsInitialized()) {
     return false;
   }
@@ -250,6 +269,7 @@ static bool get_python_location(std::string &filename, int &lineno) {
       if (main_thread != nullptr && main_thread != current &&
           get_location_from_thread(main_thread, filename, lineno)) {
         found = true;
+        other_thread = true;
       }
 
       if (!found) {
@@ -261,6 +281,7 @@ static bool get_python_location(std::string &filename, int &lineno) {
           }
           if (get_location_from_thread(thread_state, filename, lineno)) {
             found = true;
+            other_thread = true;
             break;
           }
         }
@@ -273,10 +294,21 @@ static bool get_python_location(std::string &filename, int &lineno) {
 }
 
 static SourceLine current_python_line() {
+  while (!g_source_contexts.empty() &&
+         !g_source_contexts.back().session->load()) {
+    g_source_contexts.pop_back();
+  }
+  if (!g_source_contexts.empty()) {
+    return g_source_contexts.back().line;
+  }
   SourceLine line{"<unknown>", 0};
-  if (!get_python_location(line.filename, line.lineno)) {
+  bool other_thread = false;
+  if (!get_python_location(line.filename, line.lineno, other_thread)) {
     line.filename = "<unknown>";
     line.lineno = 0;
+    line.attribution = "unknown";
+  } else if (other_thread) {
+    line.attribution = "other_thread_heuristic";
   }
   return line;
 }
@@ -399,20 +431,24 @@ static void handle_kernel_activity(CUpti_Activity *record) {
   if (kernel->end <= kernel->start) {
     return;
   }
+  g_activity_records.fetch_add(1);
 
-  SourceLine line{"<unknown>", 0};
+  SourceLine line{"<unknown>", 0, "unknown"};
   {
     std::lock_guard<std::mutex> lock(g_correlation_mutex);
     auto it = g_correlation_map.find(kernel->correlationId);
     if (it != g_correlation_map.end()) {
       line = it->second;
       g_correlation_map.erase(it);
+    } else {
+      g_unmatched_records.fetch_add(1);
     }
   }
 
   CompletedKernel completed;
   completed.filename = std::move(line.filename);
   completed.lineno = line.lineno;
+  completed.attribution = std::move(line.attribution);
   completed.device_id = static_cast<int>(kernel->deviceId);
   g_tracked_pm_device.store(completed.device_id);
   completed.start_ns = kernel->start;
@@ -440,14 +476,41 @@ static void handle_kernel_activity(CUpti_Activity *record) {
 
 static void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size,
                                       size_t *max_num_records) {
-  *buffer = g_activity_buffer;
-  *size = kActivityBufferBytes;
+  std::unique_ptr<uint8_t[]> owned;
+  {
+    std::lock_guard<std::mutex> lock(g_buffer_mutex);
+    if (!g_free_activity_buffers.empty()) {
+      owned = std::move(g_free_activity_buffers.back());
+      g_free_activity_buffers.pop_back();
+    }
+  }
+  if (!owned) {
+    owned.reset(new (std::nothrow) uint8_t[kActivityBufferBytes]);
+  }
+  *buffer = owned.release();
+  *size = *buffer == nullptr ? 0 : kActivityBufferBytes;
   *max_num_records = 0;
+}
+
+static void recycle_activity_buffer(uint8_t *buffer) {
+  std::unique_ptr<uint8_t[]> owned(buffer);
+  std::lock_guard<std::mutex> lock(g_buffer_mutex);
+  if (owned && g_free_activity_buffers.size() < 8) {
+    g_free_activity_buffers.push_back(std::move(owned));
+  }
 }
 
 static void CUPTIAPI buffer_completed(CUcontext /*ctx*/, uint32_t /*stream_id*/,
                                       uint8_t *buffer, size_t /*size*/,
                                       size_t valid_size) {
+  // CUPTI owns each buffer until this callback. Never hand an in-flight buffer
+  // to another requesting host thread (CUDA 13 uses per-thread buffers).
+  std::unique_ptr<uint8_t[], decltype(&recycle_activity_buffer)> owned(
+      buffer, recycle_activity_buffer);
+  size_t dropped = 0;
+  if (cuptiActivityGetNumDroppedRecords(nullptr, 0, &dropped) == CUPTI_SUCCESS) {
+    g_dropped_records.fetch_add(dropped);
+  }
   if (valid_size == 0) {
     return;
   }
@@ -559,9 +622,9 @@ static PyObject *cupti_start(PyObject * /*self*/, PyObject * /*args*/) {
     Py_RETURN_NONE;
   }
 
-  if (g_activity_buffer == nullptr) {
-    g_activity_buffer = new uint8_t[kActivityBufferBytes];
-  }
+  g_activity_records.store(0);
+  g_unmatched_records.store(0);
+  g_dropped_records.store(0);
 
   CUptiResult status = cuptiActivityRegisterCallbacks(buffer_requested,
                                                       buffer_completed);
@@ -670,6 +733,14 @@ static PyObject *make_kernel_meta_dict(const CompletedKernel &kernel) {
   if (meta == nullptr) {
     return nullptr;
   }
+  PyObject *source = PyUnicode_FromString(kernel.attribution.c_str());
+  if (source == nullptr ||
+      PyDict_SetItemString(meta, "attribution_source", source) < 0) {
+    Py_XDECREF(source);
+    Py_DECREF(meta);
+    return nullptr;
+  }
+  Py_DECREF(source);
   if (!kernel.name.empty()) {
     if (PyDict_SetItemString(meta, "name", PyUnicode_FromString(kernel.name.c_str())) <
         0) {
@@ -992,7 +1063,95 @@ static PyObject *cupti_drain_range_merged(PyObject * /*self*/, PyObject * /*args
   return list;
 }
 
+static void destroy_source_session(PyObject *capsule) {
+  auto *session = static_cast<SourceSession *>(
+      PyCapsule_GetPointer(capsule, kSourceSession));
+  if (session != nullptr) {
+    (*session)->store(false);
+    delete session;
+  }
+}
+
+static PyObject *new_source_session(PyObject *, PyObject *) {
+  auto *session = new SourceSession(std::make_shared<std::atomic<bool>>(true));
+  PyObject *capsule = PyCapsule_New(session, kSourceSession, destroy_source_session);
+  if (capsule == nullptr) {
+    delete session;
+  }
+  return capsule;
+}
+
+static PyObject *end_source_session(PyObject *, PyObject *capsule) {
+  auto *session = static_cast<SourceSession *>(
+      PyCapsule_GetPointer(capsule, kSourceSession));
+  if (session == nullptr) {
+    return nullptr;
+  }
+  (*session)->store(false);
+  Py_RETURN_NONE;
+}
+
+static PyObject *push_source_context(PyObject *, PyObject *args) {
+  PyObject *capsule;
+  const char *filename;
+  const char *source;
+  int lineno;
+  if (!PyArg_ParseTuple(args, "Osis", &capsule, &filename, &lineno, &source)) {
+    return nullptr;
+  }
+  auto *session = static_cast<SourceSession *>(
+      PyCapsule_GetPointer(capsule, kSourceSession));
+  if (session == nullptr) {
+    return nullptr;
+  }
+  if (!(*session)->load() || lineno <= 0) {
+    PyErr_SetString(PyExc_ValueError, "Inactive source session or invalid line");
+    return nullptr;
+  }
+  while (!g_source_contexts.empty() &&
+         !g_source_contexts.back().session->load()) {
+    g_source_contexts.pop_back();
+  }
+  const size_t token = g_source_contexts.size();
+  g_source_contexts.push_back(
+      {SourceLine{filename, lineno, source}, *session});
+  return PyLong_FromSize_t(token);
+}
+
+static PyObject *pop_source_context(PyObject *, PyObject *args) {
+  Py_ssize_t token;
+  if (!PyArg_ParseTuple(args, "n", &token)) {
+    return nullptr;
+  }
+  if (token < 0 || static_cast<size_t>(token) >= g_source_contexts.size()) {
+    PyErr_SetString(PyExc_ValueError, "Source context token is not active on this thread");
+    return nullptr;
+  }
+  g_source_contexts.resize(static_cast<size_t>(token));
+  Py_RETURN_NONE;
+}
+
+static PyObject *collection_diagnostics(PyObject *, PyObject *) {
+  return Py_BuildValue(
+      "{sK,sK,sK}", "kernel_records",
+      static_cast<unsigned long long>(g_activity_records.load()),
+      "unmatched_correlation_records",
+      static_cast<unsigned long long>(g_unmatched_records.load()),
+      "dropped_activity_records",
+      static_cast<unsigned long long>(g_dropped_records.load()));
+}
+
 static PyMethodDef ScaleneCuptiMethods[] = {
+    {"collection_diagnostics", collection_diagnostics, METH_NOARGS,
+     "Return collected, unmatched-correlation, and CUPTI-dropped record counts."},
+    {"new_source_session", new_source_session, METH_NOARGS,
+     "Create a cancellable explicit source-attribution session."},
+    {"end_source_session", end_source_session, METH_O,
+     "Invalidate the session on every thread, including failed backward nodes."},
+    {"push_source_context", push_source_context, METH_VARARGS,
+     "Push (session, filename, line, provenance) on the calling thread."},
+    {"pop_source_context", pop_source_context, METH_VARARGS,
+     "Restore the calling thread's source stack to the returned token."},
     {"version", cupti_version, METH_NOARGS,
      "Return the linked CUPTI version (0 on failure)."},
     {"is_available", cupti_is_available, METH_NOARGS,
