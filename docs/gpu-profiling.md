@@ -73,7 +73,9 @@ torch.cuda.synchronize()
 
 Many NVIDIA GPUs (not only Ada) expose **one PM metric group per session**. In a single pass you may get **BW%** *or* **FLOP%**, not both. Empty or `*` columns are expected—not a bug.
 
-Use **`--gpu-pm-multipass`** to rotate metrics in one profile and populate BW%, FLOP%, and on **dense GEMM lines** hybrid **`sass_static` AI** (~±5% vs range/Nsight). Overhead ~20–25% on typical benches.
+Use **`--gpu-pm-multipass`** to rotate metrics in one profile and populate BW%, FLOP%, and on **dense GEMM lines** hybrid **`sass_static` AI**. Accuracy depends on the workload, hardware, and whether DRAM bytes were measured or estimated; multipass is not an accuracy guarantee.
+
+For example, the recorded [RTX 4060 Laptop validation](../GPU-PROFILING-4060-RESULTS.md) reported GEMM arithmetic intensity of **1621** with PM-estimated bytes, **234** with range-measured bytes, and **203** with Nsight. These are historical results for that configuration, not a fresh benchmark or a general error bound. Check `n_gpu_dram_bytes_estimated` alongside `n_gpu_ai_source`: `sass_static` identifies the FLOP calculation, not the quality of the byte denominator.
 
 Set **`SCALENE_GPU_GEMM_SIZE=N`** when profiling a square GEMM bench so hybrid AI/bytes can use `2N³` static FLOPs (see `test/cupti_bench.py`).
 
@@ -83,12 +85,12 @@ Set **`SCALENE_GPU_GEMM_SIZE=N`** when profiling a square GEMM bench so hybrid A
 |------|-----|-------------------|----------|
 | **Sampled PM** (default) | `--gpu` | ~15–20% on GPU-bound code | Directional “memory vs compute” hints per line |
 | **PM off** | `--gpu --no-gpu-pm` | ~1% extra vs bare | No admin, or you only need kernel ms |
-| **Multi-pass** | `--gpu --gpu-pm-multipass` | ~20–25% (**5 passes**) | BW%, FLOP%/occ; **GEMM:** hybrid bytes + `sass_static` AI |
+| **Multi-pass** | `--gpu --gpu-pm-multipass` | ~20–25% on reference benches; pass count depends on the metric plan | BW%, FLOP%/occ; **GEMM:** hybrid bytes + `sass_static` AI |
 | **Range / precise** | `--gpu-pm-precise=file:line` | **Expert tier** — not capped at ~20%; kernel replay on target line(s) | Exact bytes + ops + elapsed bound on selected lines |
 | **Auto precise** | `--gpu-pm-precise=auto` | Discovery + range (~2× program wall time) | Exact **sass/byte** AI on GEMM-like hot lines |
 | **Hot from profile** | `--gpu-pm-precise=hot --gpu-pm-precise-from-profile=prev.json` | Range only (recommended after multipass) | Expert roofline on hottest line without re-discovery |
 
-**Default stays PM sampling** (`--gpu` or `--gpu-pm-multipass`) to preserve Scalene’s ~15–25% overhead budget. **Range profiling is opt-in** when you need expert roofline on specific lines and accept higher overhead.
+**Default stays PM sampling** (`--gpu` or `--gpu-pm-multipass`) with a design goal of keeping overhead modest. The reference overhead figures above are workload- and hardware-dependent, not upper bounds. The RTX 4060 validation did not rerun the overhead harness. **Range profiling is opt-in** when you need more detailed counters on specific lines and accept higher overhead.
 
 Range mode rotates **DRAM BW (active + elapsed)**, **bytes**, **sass / inst_executed ops**, and **SM / tensor-core / occupancy** passes on the target line only. Tensor-core throughput (`sm__pipe_tensor_cycles_active…`) is collected when the GPU schedules it and feeds **FLOP%** when SM throughput is missing (same as multipass).
 
@@ -96,7 +98,7 @@ Range mode rotates **DRAM BW (active + elapsed)**, **bytes**, **sass / inst_exec
 
 | `n_gpu_ai_source` | GUI | Trust for optimization |
 |-------------------|-----|------------------------|
-| `sass_static` | AI **†** | **High on dense GEMM** — static FLOPs ÷ measured or PM-estimated bytes |
+| `sass_static` | AI **†** | Static GEMM FLOPs ÷ bytes; check whether those bytes were measured or PM-estimated |
 | `counters` | AI **†** | Exact sass op / byte ratio when range collects both (GEMM-like kernels) |
 | `estimated_roofline` | AI **~** | Directional on **single-kernel** lines only — **suppressed on multi-kernel forwards** |
 | `inst_instruction_proxy` | AI **~** | **Not FLOPs** — suppressed on multi-kernel forwards |
@@ -105,7 +107,7 @@ Range mode rotates **DRAM BW (active + elapsed)**, **bytes**, **sass / inst_exec
 | `gpu_bottleneck` | Trust | Notes |
 |------------------|-------|-------|
 | `sync`, `launch` | **High** | From Activity API + sync/launch heuristics |
-| `memory`, `compute` | **High on GEMM** when AI is `sass_static` or `counters` | Range tier preferred for conv |
+| `memory`, `compute` | Heuristic; depends on measurement quality and scope | `sass_static` alone does not establish measured bytes; validate the counters and workload |
 | (empty) | **Expected** on Ada multipass forwards | Occupancy FLOP% proxy + no trusted AI — use range or Nsight on one kernel |
 
 **DRAM bytes JSON fields:** `n_gpu_dram_bytes`, `n_gpu_dram_bytes_per_replay`, `n_gpu_dram_bytes_estimated`, `n_gpu_bytes_replay_count`. PM byte estimation runs **only on eligible GEMM bench lines** (not ResNet forwards).
@@ -131,7 +133,7 @@ PM sampling is **device-wide periodic snapshots** (~2 ms GPU-time interval), not
 
 3. **AI~ (`estimated_roofline`)** — ridge × (compute%/BW%). **Not used on multi-kernel forward lines.** On GEMM, prefer **`sass_static`** hybrid AI from multipass or range.
 
-4. **Hybrid `sass_static` AI** — `2N³ / bytes` (or SASS-weighted FLOPs) when `SCALENE_GPU_GEMM_SIZE` is set. PM tier estimates bytes from DRAM throughput when `dram__bytes.sum` does not schedule (~±5% vs Nsight on reference GEMM).
+4. **Hybrid `sass_static` AI** — `2N³ / bytes` (or SASS-weighted FLOPs) when `SCALENE_GPU_GEMM_SIZE` is set. PM tier estimates bytes from DRAM throughput when `dram__bytes.sum` does not schedule. Those estimates can substantially inflate AI, as in the RTX 4060 result above; use range or Nsight to validate conclusions.
 
 5. **Attribution overlap** — PM samples match kernels by time overlap. Multi-kernel forwards aggregate many launches; PM roofline columns are suppressed.
 
@@ -314,7 +316,7 @@ When CUPTI is active, Scalene **disables framework GPU profilers** (Kineto) to a
 | No CUPTI columns | GPU below Volta, or extension not built |
 | GPU ms OK, PM columns `*` | No admin, `--no-gpu-pm`, short run, or single-metric GPU |
 | `cupti_pm_sampling: false` in JSON | PM did not attach; check stderr for privilege message |
-| Multipass incomplete (fewer than 5 passes) | Run too short for pass rotation; use a longer benchmark |
+| Multipass incomplete (planned passes not all collected) | Run too short for pass rotation; use a longer benchmark |
 | Bound column empty on hot GEMM line | On Ada, use range or check for `sass_static` AI; bound needs trusted AI |
 | Bound empty on ResNet forward line | **Expected** — PM bytes/AI suppressed; trust GPU ms |
 | PM bytes/AI blank on forward, show on GEMM | Forward suppression (2026-06-25); not a bug |
