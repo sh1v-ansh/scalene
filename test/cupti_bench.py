@@ -21,9 +21,9 @@ import os
 import time
 
 # --- tune these for longer runs / richer PM counters -------------------------
-SIZE = 4096  # matrix side length
-ITERS = 200  # synced matmul iterations in the profiled loop
-WARMUP = 5  # warmup iterations (still profiled, but before the timed print)
+SIZE = int(os.environ.get("SCALENE_GPU_GEMM_SIZE", "4096"))
+ITERS = int(os.environ.get("SCALENE_GPU_BENCH_ITERS", "200"))
+WARMUP = int(os.environ.get("SCALENE_GPU_BENCH_WARMUP", "5"))
 
 
 def run_matmul_loop(size: int, iters: int, device) -> float:
