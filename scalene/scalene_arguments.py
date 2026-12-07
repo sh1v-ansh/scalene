@@ -9,6 +9,7 @@ from typing_extensions import Unpack
 class ScaleneArgumentsDict(TypedDict, total=False):
     cpu: bool
     gpu: bool
+    gpu_attribution: str
     gpu_pm: bool
     gpu_pm_multipass: bool
     gpu_pm_metric: str
@@ -65,6 +66,7 @@ def _set_defaults() -> ScaleneArgumentsDict:
     return {
         "cpu": True,
         "gpu": True,
+        "gpu_attribution": "stack",
         "gpu_pm": True,
         "gpu_pm_multipass": False,
         "gpu_pm_metric": "",
@@ -157,6 +159,7 @@ CHILD_PROPAGATED_ARGS: Tuple[ChildArgSpec, ...] = (
     ChildArgSpec("off", "--off"),
     ChildArgSpec("use_virtual_time", "--use-virtual-time"),
     ChildArgSpec("gpu", "--gpu"),
+    ChildArgSpec("gpu_attribution", "--gpu-attribution", takes_value=True),
     ChildArgSpec("memory", "--memory"),
     ChildArgSpec("profile_all", "--profile-all"),
     ChildArgSpec("profile_system_libraries", "--profile-system-libraries"),

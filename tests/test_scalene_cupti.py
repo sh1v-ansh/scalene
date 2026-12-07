@@ -495,6 +495,32 @@ def test_counter_is_rate_metric() -> None:
     assert not counter_is_rate_metric(GPU_COUNTER_INST_EXECUTED_SUM)
 
 
+def test_finalization_collects_records_delivered_only_at_stop(monkeypatch):
+    from types import SimpleNamespace
+    from scalene.scalene_profiler import Scalene
+
+    cupti = MagicMock(pm_mode=0)
+    late_kernel = ("late.py", 9, 0, 100)
+    cupti.drain.side_effect = [[], [], [late_kernel]]
+    collected = []
+    gpu_stats = SimpleNamespace(peak_dram_gbps=0, peak_fp32_flops_per_sec=0)
+
+    def diagnostics():
+        assert cupti.stop.called
+        return {"kernel_records": 1}
+
+    cupti.collection_diagnostics.side_effect = diagnostics
+    monkeypatch.setattr(Scalene, "_Scalene__cupti", cupti)
+    monkeypatch.setattr(Scalene, "_Scalene__stats", SimpleNamespace(gpu_stats=gpu_stats))
+    monkeypatch.setattr(Scalene, "_record_gpu_kernels", lambda batch: collected.extend(batch))
+    monkeypatch.setattr(Scalene, "_record_gpu_sync_events", lambda batch: None)
+    monkeypatch.setattr(Scalene, "_apply_line_pm_aggregation", lambda: None)
+    monkeypatch.setattr(Scalene, "_ensure_gpu_peak_metrics", lambda: None)
+    Scalene._finalize_gpu_cupti_stats()
+    assert collected == [late_kernel]
+    assert gpu_stats.collection_diagnostics == {"kernel_records": 1}
+
+
 def test_gpu_occupancy_scale_env(monkeypatch: pytest.MonkeyPatch) -> None:
     import importlib
 

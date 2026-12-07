@@ -630,6 +630,10 @@ class GPUStatistics:
         self.gpu_kernel_count: dict[Any, dict[Any, float]] = defaultdict(
             lambda: defaultdict(float)
         )
+        self.gpu_attribution_sources: dict[Any, dict[Any, dict[str, float]]] = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(float))
+        )
+        self.collection_diagnostics: dict[str, int] = {}
 
         # Merged Activity timestamp window per line for line-level PM aggregation
         # (min kernel start, max kernel end across all kernels on that line).
@@ -671,6 +675,8 @@ class GPUStatistics:
         self.gpu_sync_count.clear()
         self.gpu_short_kernel_count.clear()
         self.gpu_kernel_count.clear()
+        self.gpu_attribution_sources.clear()
+        self.collection_diagnostics.clear()
         self.gpu_line_window_start_ns.clear()
         self.gpu_line_window_end_ns.clear()
         self.gpu_kernel_launches.clear()
@@ -1300,6 +1306,8 @@ class GPUStatistics:
         filename = gpu_stat_filename(filename)
         self.gpu_kernel_time[filename][lineno] += duration_ns / 1_000_000_000
         self.gpu_kernel_count[filename][lineno] += 1.0
+        source = str((meta or {}).get("attribution_source", "legacy_unknown"))
+        self.gpu_attribution_sources[filename][lineno][source] += 1.0
         if duration_ns < GPU_SHORT_KERNEL_THRESHOLD_NS:
             self.gpu_short_kernel_count[filename][lineno] += 1.0
         if meta:
@@ -1793,6 +1801,8 @@ class ScaleneStatistics:
             fn_stats.gpu_stats.gpu_kernel_count[fn_name][
                 first_line_no
             ] += self.gpu_stats.gpu_kernel_count[gpu_fname][line_no]
+            for source, count in self.gpu_stats.gpu_attribution_sources[gpu_fname][line_no].items():
+                fn_stats.gpu_stats.gpu_attribution_sources[fn_name][first_line_no][source] += count
             fn_stats.cpu_stats.cpu_utilization[fn_name][
                 first_line_no
             ] += self.cpu_stats.cpu_utilization[filename][line_no]
@@ -2029,6 +2039,10 @@ class ScaleneStatistics:
                 )
                 self.increment_gpu_counter_samples(
                     self.gpu_stats.gpu_counter_samples, x.gpu_stats.gpu_counter_samples
+                )
+                self.increment_gpu_counter_samples(
+                    self.gpu_stats.gpu_attribution_sources,
+                    x.gpu_stats.gpu_attribution_sources,
                 )
                 self.increment_gpu_counter_kernel_count(
                     self.gpu_stats.gpu_counter_kernel_count,

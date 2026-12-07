@@ -189,6 +189,19 @@ class ScaleneCUPTI:
     # wrapper stays usable even against a backend build that predates a given
     # entry point.
 
+    def torch_attribution(self, should_trace: Any) -> Any:
+        """Create an optional source adapter; never start torch.profiler."""
+        if not self._available:
+            raise RuntimeError("PyTorch source attribution requires the native CUPTI backend")
+        from scalene.scalene_cupti_torch import CUPTITorchAttribution
+
+        return CUPTITorchAttribution(self._backend, should_trace)
+
+    def collection_diagnostics(self) -> dict:
+        """Return optional native coverage diagnostics without claiming correctness."""
+        query = getattr(self._backend, "collection_diagnostics", None)
+        return dict(query()) if callable(query) else {}
+
     def start(self) -> None:
         """Begin CUPTI profiling (Callback/Activity/PM sessions)."""
         if self._available:

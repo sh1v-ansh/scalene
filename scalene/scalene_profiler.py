@@ -1354,6 +1354,10 @@ class Scalene:
                             file=sys.stderr,
                         )
         Scalene.__cupti.stop()
+        Scalene._record_gpu_kernels(Scalene.__cupti.drain(force=True))
+        diagnostics = getattr(Scalene.__cupti, "collection_diagnostics", None)
+        if diagnostics is not None:
+            Scalene.__stats.gpu_stats.collection_diagnostics = dict(diagnostics())
         Scalene._record_gpu_sync_events(Scalene.__cupti.drain_sync_events())
 
     @staticmethod
@@ -1786,7 +1790,10 @@ class Scalene:
 
                 # Framework GPU tracers (Kineto/TF) conflict with CUPTI PM Sampling.
                 set_cupti_owns_gpu_profiling(True)
-                set_cupti_gpu_profiling_active(True)
+                set_cupti_gpu_profiling_active(
+                    True,
+                    source_attribution=getattr(Scalene.__args, "gpu_attribution", "stack") == "torch",
+                )
                 gpu_pm = getattr(Scalene.__args, "gpu_pm", True)
                 gpu_pm_multipass = getattr(Scalene.__args, "gpu_pm_multipass", False)
                 from scalene.scalene_cupti_metrics import (
@@ -1847,7 +1854,15 @@ class Scalene:
         # Run the code being profiled.
         exit_status = 0
         try:
-            exec(code, the_globals, the_locals)
+            attribution = contextlib.nullcontext()
+            if getattr(Scalene.__args, "gpu_attribution", "stack") == "torch":
+                if Scalene.__cupti is None:
+                    raise RuntimeError("--gpu-attribution=torch requires the native CUPTI backend")
+                attribution = Scalene.__cupti.torch_attribution(
+                    lambda filename: Scalene._should_trace(filename, "")
+                )
+            with attribution:
+                exec(code, the_globals, the_locals)
         except SystemExit as se:
             # Intercept sys.exit and propagate the error code.
             exit_status = se.code if isinstance(se.code, int) else 1

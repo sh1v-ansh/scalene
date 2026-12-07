@@ -130,6 +130,7 @@ class ScaleneParseArgs:
         # What to profile
         "gpu": "gpu",
         "gpu-pm": "gpu_pm",
+        "gpu-attribution": "gpu_attribution",
         "gpu_pm": "gpu_pm",
         "gpu-pm-multipass": "gpu_pm_multipass",
         "gpu_pm_multipass": "gpu_pm_multipass",
@@ -371,6 +372,12 @@ class ScaleneParseArgs:
             const=True,
             default=None,
             help="profile GPU time and memory" if show_advanced else advanced_help,
+        )
+        parser.add_argument(
+            "--gpu-attribution",
+            choices=("stack", "torch"),
+            default=None,
+            help="source attribution: stack (default) or opt-in PyTorch forward/backward hooks",
         )
         parser.add_argument(
             "--gpu-pm",

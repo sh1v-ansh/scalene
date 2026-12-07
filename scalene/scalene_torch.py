@@ -24,6 +24,7 @@ _torch: Any = None
 # When Scalene's native CUPTI backend is active, disable torch.profiler CUDA
 # activity — Kineto also uses cuptiProfilerInitialize and blocks PM Sampling.
 _cupti_gpu_profiling_active = False
+_cupti_source_attribution_active = False
 try:
     import torch
 
@@ -52,10 +53,12 @@ def is_mps_available() -> bool:
     return _mps_available
 
 
-def set_cupti_gpu_profiling_active(active: bool) -> None:
+def set_cupti_gpu_profiling_active(active: bool, source_attribution: bool = False) -> None:
     """Tell TorchProfiler to skip CUDA activity (Scalene CUPTI owns GPU PM)."""
     global _cupti_gpu_profiling_active
+    global _cupti_source_attribution_active
     _cupti_gpu_profiling_active = active
+    _cupti_source_attribution_active = active and source_attribution
 
 
 def cupti_gpu_profiling_active() -> bool:
@@ -138,6 +141,10 @@ class TorchProfiler(ScaleneLibraryProfiler):
         instance.
         See https://github.com/plasma-umass/scalene/issues/991
         """
+        if _cupti_source_attribution_active:
+            # The opt-in source adapter supplies context without starting
+            # torch.profiler/Kineto or duplicating CPU operation tracing.
+            return
         if not _torch_available or _torch is None:
             return
         try:

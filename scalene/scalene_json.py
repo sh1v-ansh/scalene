@@ -325,6 +325,7 @@ class FunctionDetail(BaseModel):
     async_task_names: List[str] = Field(default_factory=list)
     is_coroutine: StrictBool = False
     n_gpu_kernel_time_sec: NonNegativeFloat = 0
+    n_gpu_attribution_sources: Dict[str, float] = Field(default_factory=dict)
     n_gpu_arithmetic_intensity: NonNegativeFloat = 0
     n_gpu_ai_source: str = ""
     n_gpu_dram_bw_pct: float = Field(0, ge=0, le=100)
@@ -800,6 +801,9 @@ class ScaleneJSON:
             "async_task_names": async_task_names_list,
             "is_coroutine": is_coroutine_fn,
             "n_gpu_kernel_time_sec": cupti_kernel_sec,
+            "n_gpu_attribution_sources": dict(
+                stats.gpu_stats.gpu_attribution_sources[gpu_fname][line_no]
+            ),
             "n_gpu_arithmetic_intensity": n_gpu_arithmetic_intensity,
             "n_gpu_ai_source": n_gpu_ai_source,
             "n_gpu_dram_bw_pct": n_gpu_dram_bw_pct,
@@ -1249,6 +1253,7 @@ class ScaleneJSON:
             "files": {},
             "gpu": self.gpu,
             "gpu_device": self.gpu_device,
+            "gpu_collection_diagnostics": stats.gpu_stats.collection_diagnostics,
             "cupti_gpu": profile_has_cupti_gpu_data(stats.gpu_stats.gpu_kernel_time),
             "cupti_pm_sampling": (
                 profile_has_cupti_pm_data(stats.gpu_stats.gpu_counter_kernel_count)

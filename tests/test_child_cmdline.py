@@ -65,6 +65,12 @@ def test_profile_all_not_propagated_when_unset():
     assert "--profile-all" not in cmdline
 
 
+def test_gpu_attribution_mode_is_propagated_to_children():
+    cmdline = Scalene._build_child_cmdline(_ns(gpu_attribution="torch"), "/tmp", 42)
+    quote = '"' if sys.platform == "win32" else "'"
+    assert f"--gpu-attribution={quote}torch{quote}" in cmdline
+
+
 def test_profile_scope_filters_propagated():
     cmdline = Scalene._build_child_cmdline(
         _ns(
